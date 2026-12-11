@@ -32,6 +32,11 @@
 #include "../src/virp_onode.c"
 
 #include "virp_federation.h"
+#ifdef VIRP_DRIVER_CISCO
+/* The real Cisco gate classifier (src/drivers/driver_cisco.c). Declared
+ * here: virp_driver_cisco.h needs libssh2 types this file does not use. */
+virp_trust_tier_t cisco_gate_tier(const char *command);
+#endif
 #include <assert.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -783,6 +788,79 @@ static void t_H4_policy_mode_consults_driver(void)
 
     fx_destroy(fx);
     sqlite3_close(db);
+}
+
+/*
+ * H4 x the owner-policy port transaction (rebase onto main 69b0892).
+ *
+ * Two things must hold for the port workflow to run under H4:
+ *  - the policy side of gate_policy_tier is the CATALOG's tier
+ *    (action->tier), not one re-derived from `effect`: port.config.read
+ *    is a read (effect 0) that the catalog rates YELLOW, and deriving
+ *    GREEN from effect would drop the approval it requires;
+ *  - the real Cisco driver must classify every command of the
+ *    transaction, at the catalog's tier, in the catalog's canonical
+ *    spelling. A driver that leaves one UNCLASSIFIED fails it closed
+ *    (which is what the port fixture's stand-in driver did to every
+ *    `interface ...` line, and why the port suites returned
+ *    transport_outcome_unresolved after the rebase).
+ */
+static virp_trust_tier_t h4p_stub_tier;
+static virp_trust_tier_t h4p_route(const char *cmd) { (void)cmd; return h4p_stub_tier; }
+
+static void t_H4_port_transaction_tiers(void)
+{
+    printf("\n  H4: port transaction tiers — catalog tier, and the Cisco table agrees\n");
+    static const struct { const char *cmd; const char *op; virp_trust_tier_t tier; } T[] = {
+        { "show running-config interface %s",        "port.config.read", VIRP_TIER_YELLOW },
+        { "show interfaces %s switchport",           "port.read",        VIRP_TIER_GREEN  },
+        { "show mac address-table interface %s",     "port.read",        VIRP_TIER_GREEN  },
+        { "show cdp neighbors %s detail",            "port.read",        VIRP_TIER_GREEN  },
+        { "show lldp neighbors %s detail",           "port.read",        VIRP_TIER_GREEN  },
+        { "show vlan brief%s",                       "switch.read",      VIRP_TIER_GREEN  },
+        { "show etherchannel summary%s",             "switch.read",      VIRP_TIER_GREEN  },
+        { "interface %s switchport mode access",     "port.access",      VIRP_TIER_YELLOW },
+        { "interface %s no switchport mode",         "port.access.undo", VIRP_TIER_YELLOW },
+    };
+    static const char *const PORTS[] = { "Ethernet0/1", "GigabitEthernet1/0/5" };
+    virp_driver_t stub = { .name = "h4p-stub", .vendor = VIRP_VENDOR_CISCO_IOS,
+                           .route_command = h4p_route };
+
+    for (size_t p = 0; p < 2; p++) for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        bool host = strstr(T[i].op, "switch.read") != NULL;
+        char cmd[160], msg[768];
+        snprintf(cmd, sizeof(cmd), T[i].cmd, host ? "" : PORTS[p]);
+        virp_policy_action_t a;
+        bool ok = virp_policy_classify(VIRP_VENDOR_CISCO_IOS, cmd, &a) == 0 &&
+                  strcmp(a.operation, T[i].op) == 0 && a.tier == T[i].tier;
+        snprintf(msg, sizeof(msg), "catalog: '%s' is %s at tier %s", cmd,
+                 T[i].op, gate_tier_name(T[i].tier));
+        CHECK(ok, msg);
+        if (!ok) continue;
+
+        /* (5) The policy side is action->tier. A driver that says GREEN
+         * to everything must not lower a sensitive read to GREEN. */
+        h4p_stub_tier = VIRP_TIER_GREEN;
+        snprintf(msg, sizeof(msg), "driver GREEN: '%s' is gated at the catalog's %s",
+                 a.command, gate_tier_name(T[i].tier));
+        CHECK(gate_policy_tier(&stub, &a) == T[i].tier, msg);
+        h4p_stub_tier = VIRP_TIER_RED;
+        CHECK(gate_policy_tier(&stub, &a) == VIRP_TIER_RED,
+              "driver RED still tightens it to RED");
+        h4p_stub_tier = VIRP_TIER_UNCLASSIFIED;
+        CHECK(gate_policy_tier(&stub, &a) == VIRP_TIER_UNCLASSIFIED,
+              "a driver with no opinion still fails it closed");
+
+#ifdef VIRP_DRIVER_CISCO
+        /* (4) The real table, on the catalog's canonical command. */
+        snprintf(msg, sizeof(msg), "cisco_gate_tier('%s') is %s, the catalog's tier",
+                 a.command, gate_tier_name(T[i].tier));
+        CHECK(cisco_gate_tier(a.command) == T[i].tier, msg);
+#endif
+    }
+#ifndef VIRP_DRIVER_CISCO
+    printf("    note: built without CISCO=1 — the real Cisco table was NOT checked\n");
+#endif
 }
 
 static void t_H4_challenge_consults_driver(void)
@@ -3659,6 +3737,7 @@ static const struct { const char *name; void (*fn)(void); } TESTS[] = {
     { "t_H2_executed_must_be_single_boolean", t_H2_executed_must_be_single_boolean },
     { "t_H3_uid_ceiling_contract",            t_H3_uid_ceiling_contract },
     { "t_H4_policy_mode_consults_driver",     t_H4_policy_mode_consults_driver },
+    { "t_H4_port_transaction_tiers",          t_H4_port_transaction_tiers },
     { "t_H4_challenge_consults_driver",       t_H4_challenge_consults_driver },
     { "t_M1_whole_buffer_exact_length_no_duplicate_keys",
                                               t_M1_whole_buffer_exact_length_no_duplicate_keys },
