@@ -7,12 +7,20 @@ in src/virp_onode.c) agree on byte layout over a real Unix socket. The
 C unit tests and Python smoke tests pass independently; this harness
 proves they pass together.
 
-Opt-in — run with: make test-validator-e2e
-(Requires prod-full: build/virp-onode-prod must exist.)
+Run with: make test-validator-e2e
 
-Scope is intentionally small: three round-trips (PASS, BLOCK on
-prose_hash, WARN on null evidence). Matrix-level coverage stays in
-tests/test_validator.c.
+The daemon under test is build/policy_fixture_daemon: the production
+daemon code with a MANDATORY owner policy, a durable policy journal and
+the in-memory mock device. The installed production binary cannot be
+launched here because it requires its policy and journal in root custody;
+tests/policy_fixture_daemon.c states exactly what the fixture substitutes
+(filesystem custody and device transport) and what it does not.
+
+Scope is intentionally small: a real execute whose receipt is cited
+(PASS), the same evidence cited for another device and a self-appended
+note (BLOCK, with the reason codes), BLOCK on prose_hash, and WARN on
+null evidence. Matrix-level coverage stays in tests/test_validator.c and
+tests/test_validator_binding.c.
 """
 
 import hashlib
@@ -32,10 +40,14 @@ sys.path.insert(0, REPO_ROOT)
 
 from api.validator import (  # noqa: E402
     Decision, Violation, Assertion, build_manifest, validate_turn,
+    execute_with_receipt,
 )
 
 
-ONODE_BIN = os.path.join(REPO_ROOT, "build", "virp-onode-prod")
+ONODE_BIN = os.environ.get(
+    "VIRP_POLICY_FIXTURE",
+    os.path.join(REPO_ROOT, "build", "policy_fixture_daemon"))
+POLICY_SCHEMA = os.path.join(REPO_ROOT, "deploy", "policy-schema.sql")
 VIRP_FRAME_VERSION = 0x02
 
 
@@ -61,7 +73,7 @@ def _recv_framed(sock):
 
 
 class ValidatorE2E(unittest.TestCase):
-    """Round-trip tests against a real virp-onode-prod subprocess."""
+    """Round-trip tests against the owner-policy fixture daemon."""
 
     proc: "subprocess.Popen | None" = None
     tmp: str = ""
@@ -69,49 +81,25 @@ class ValidatorE2E(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not os.path.exists(ONODE_BIN):
-            raise unittest.SkipTest(
-                f"missing {ONODE_BIN}; run: make prod-full"
-            )
+            # A missing harness is a failure, not a skip: this suite is
+            # part of all-tests and must not go green by not running.
+            raise RuntimeError(
+                f"missing {ONODE_BIN}; run: make test-validator-e2e")
 
         cls.tmp = tempfile.mkdtemp(prefix="virp_test_e2e_")
-        cls.okey_path   = os.path.join(cls.tmp, "okey.bin")
-        cls.chain_key   = os.path.join(cls.tmp, "chain.key")
-        cls.chain_db    = os.path.join(cls.tmp, "chain.db")
-        cls.sock_path   = os.path.join(cls.tmp, "onode.sock")
-        cls.devices     = os.path.join(cls.tmp, "devices.json")
+        os.chmod(cls.tmp, 0o700)
+        cls.sock_path = os.path.join(cls.tmp, "onode.sock")
+        cls.chain_db  = os.path.join(cls.tmp, "chain.db")
+        cls.journal   = os.path.join(cls.tmp, "policy.db")
 
-        # O-Key and chain key: 32 raw bytes each, mode 0600, owned by
-        # this UID. The prod binary refuses to generate an O-Key at
-        # startup even though its usage help says it will; load-only.
-        for path in (cls.okey_path, cls.chain_key):
-            with open(path, "wb") as f:
-                f.write(os.urandom(32))
-            os.chmod(path, 0o600)
-
-        # The prod binary refuses to start without at least one device.
-        # A mock device satisfies that; no connection is made until a
-        # execute request targets it, and this harness never sends one.
-        with open(cls.devices, "w") as f:
-            json.dump({"devices": [{
-                "hostname": "mock-1",
-                "host": "127.0.0.1",
-                "port": 22,
-                "vendor": "mock",
-                "username": "u",
-                "password": "p",
-                "node_id": "01010101",
-            }]}, f)
-
+        # stderr goes to a file: the daemon logs every request, and an
+        # unread pipe would eventually block it.
+        cls.log_path = os.path.join(cls.tmp, "daemon.log")
+        cls.log = open(cls.log_path, "wb")
         cls.proc = subprocess.Popen(
-            [ONODE_BIN,
-             "-k", cls.okey_path,
-             "-s", cls.sock_path,
-             "-d", cls.devices,
-             "-c", cls.chain_db,
-             "-C", cls.chain_key,
-             "-n", "00000001"],
+            [ONODE_BIN, cls.tmp, POLICY_SCHEMA],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=cls.log,
         )
 
         # Poll until the socket is connectable. 5s is generous for a
@@ -120,7 +108,8 @@ class ValidatorE2E(unittest.TestCase):
         ready = False
         while time.monotonic() < deadline:
             if cls.proc.poll() is not None:
-                err = cls.proc.stderr.read().decode("utf-8", errors="replace")
+                with open(cls.log_path, "rb") as lf:
+                    err = lf.read().decode("utf-8", errors="replace")
                 raise RuntimeError(f"virp-onode died during startup:\n{err}")
             if os.path.exists(cls.sock_path):
                 try:
@@ -137,31 +126,16 @@ class ValidatorE2E(unittest.TestCase):
             cls.proc.terminate()
             raise RuntimeError("virp-onode socket never became connectable")
 
-        # Seed the chain with one observation so the PASS case has a
-        # real artifact_hash to cite. Use chain_append — the same
-        # dispatcher path a live tool result would take.
-        cls.seed_hash = hashlib.sha256(b"seed-tool-output").hexdigest()
+        # Evidence is the gate_execution record of a real execute, and
+        # the only way a socket client learns its hash is the receipt.
         cls.seed_session = "s-e2e"
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(5.0)
-        try:
-            s.connect(cls.sock_path)
-            _send_framed(s, {
-                "action":        "chain_append",
-                "session_id":    cls.seed_session,
-                "artifact_type": "observation",
-                "artifact_id":   "obs-seed",
-                "artifact_hash": cls.seed_hash,
-            })
-            resp = _recv_framed(s)
-        finally:
-            s.close()
-
-        if len(resp) == 4:
-            code = struct.unpack("!I", resp)[0]
-            raise RuntimeError(f"chain_append seed failed, onode error {code}")
-        if len(resp) < 56:
-            raise RuntimeError(f"chain_append seed: short response ({len(resp)}B)")
+        cls.receipt = execute_with_receipt("mock-1", "show version",
+                                           socket_path=cls.sock_path)
+        if not cls.receipt.recorded:
+            raise RuntimeError(
+                "execute on mock-1 wrote no gate_execution record "
+                f"(first frame {len(cls.receipt.observation)}B)")
+        cls.seed_hash = cls.receipt.artifact_hash
 
     @classmethod
     def tearDownClass(cls):
@@ -172,14 +146,42 @@ class ValidatorE2E(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 cls.proc.kill()
                 cls.proc.wait(timeout=2)
+        if getattr(cls, "log", None) is not None:
+            cls.log.close()
         if cls.tmp:
             shutil.rmtree(cls.tmp, ignore_errors=True)
 
     # -- Round trips --------------------------------------------------
 
     def test_pass_roundtrip(self):
-        """Evidence seeded in chain + cited in manifest → PASS."""
-        prose = "BGP session on r1 is established."
+        """A real execution, cited from its receipt → PASS."""
+        self.assertEqual(self.receipt.session_id, "gate-enforce:mock-1")
+        self.assertEqual(len(self.seed_hash), 64)
+        prose = "mock-1 is running the expected software version."
+        manifest = build_manifest(
+            session_id=self.seed_session,
+            prose=prose,
+            tool_call_refs=[self.seed_hash],
+            assertions=[
+                Assertion(device="mock-1",
+                          claim_type="state_read",
+                          evidence_ref=self.seed_hash),
+            ],
+        )
+        r = validate_turn(self.seed_session, prose, manifest,
+                          socket_path=self.sock_path)
+        self.assertEqual(r.decision, Decision.PASS,
+                         f"expected PASS, got {r.decision.name} "
+                         f"({r.turn_violation.name}, {r.per_assertion})")
+        self.assertEqual(r.turn_violation, Violation.NONE)
+        self.assertEqual(len(r.per_assertion), 1)
+        self.assertEqual(r.per_assertion[0][0], Decision.PASS)
+        self.assertGreaterEqual(r.chain_sequence, 1)
+        self.assertEqual(len(r.chain_entry_hash), 64)
+
+    def test_block_wrong_device(self):
+        """mock-1's execution cited for a claim about r1 → BLOCK."""
+        prose = "r1 is running the expected software version."
         manifest = build_manifest(
             session_id=self.seed_session,
             prose=prose,
@@ -192,14 +194,58 @@ class ValidatorE2E(unittest.TestCase):
         )
         r = validate_turn(self.seed_session, prose, manifest,
                           socket_path=self.sock_path)
-        self.assertEqual(r.decision, Decision.PASS,
-                         f"expected PASS, got {r.decision.name} "
-                         f"({r.turn_violation.name})")
-        self.assertEqual(r.turn_violation, Violation.NONE)
-        self.assertEqual(len(r.per_assertion), 1)
-        self.assertEqual(r.per_assertion[0][0], Decision.PASS)
-        self.assertGreaterEqual(r.chain_sequence, 1)
-        self.assertEqual(len(r.chain_entry_hash), 64)
+        self.assertEqual(r.decision, Decision.BLOCK)
+        self.assertEqual(r.per_assertion[0][1],
+                         Violation.EVIDENCE_WRONG_DEVICE)
+        self.assertIn("EVIDENCE_WRONG_DEVICE", r.banner())
+
+    def test_agent_cannot_write_its_own_evidence(self):
+        """Under owner policy an agent's chain_append is refused, and a
+        hash it could not record is not evidence → BLOCK."""
+        body = json.dumps({"note": "mock-1 running-config changed"})
+        h = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)
+        try:
+            s.connect(self.sock_path)
+            _send_framed(s, {
+                "action":           "chain_append",
+                "session_id":       self.seed_session,
+                "artifact_type":    "evidence_item",
+                "artifact_id":      "note-e2e",
+                "artifact_hash":    h,
+                "artifact_content": body,
+            })
+            resp = _recv_framed(s)
+        finally:
+            s.close()
+        self.assertEqual(len(resp), 4,
+                         "owner policy must refuse an agent chain_append")
+
+        prose = "mock-1's configuration was changed."
+        manifest = build_manifest(
+            session_id=self.seed_session,
+            prose=prose,
+            tool_call_refs=[h],
+            assertions=[
+                Assertion(device="mock-1",
+                          claim_type="config_change",
+                          evidence_ref=h),
+            ],
+        )
+        r = validate_turn(self.seed_session, prose, manifest,
+                          socket_path=self.sock_path)
+        self.assertEqual(r.decision, Decision.BLOCK)
+        self.assertEqual(r.per_assertion[0][1],
+                         Violation.EVIDENCE_NOT_IN_CHAIN)
+
+    def test_unauthorized_command_is_refused_before_dispatch(self):
+        """A command outside the owner policy's grant executes nothing and
+        leaves nothing to cite."""
+        rc = execute_with_receipt("mock-1", "show running-config",
+                                  socket_path=self.sock_path)
+        self.assertFalse(rc.recorded)
+        self.assertEqual(len(rc.observation), 4)
 
     def test_block_prose_hash_mismatch(self):
         """Declared prose_hash does not match SHA-256(prose) → BLOCK."""

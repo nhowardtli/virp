@@ -2442,9 +2442,19 @@ test-validator: $(TEST_VALIDATOR)
 # trips three cases through api/validator to prove the C dispatcher and
 # the Python client agree on byte layout. Kept out of `make test` so the
 # default suite stays fast and driver-free.
+# The production binary requires an owner policy and journal in ROOT
+# custody, which an unprivileged run cannot provide. The harness below is
+# the same daemon code with the policy attached through the embedder API
+# and the mock device transport (see tests/policy_fixture_daemon.c for
+# exactly what that does and does not exercise). No production switch is
+# involved.
+$(BUILD_DIR)/policy_fixture_daemon: tests/policy_fixture_daemon.c $(LIB)
+	$(CC) $(CFLAGS) $< $(LIB) $(LDFLAGS) -o $@
+
 .PHONY: test-validator-e2e
-test-validator-e2e: prod-full
-	python3 tests/test_validator_e2e.py
+test-validator-e2e: $(BUILD_DIR)/policy_fixture_daemon
+	umask 077; VIRP_POLICY_FIXTURE="$(abspath $(BUILD_DIR)/policy_fixture_daemon)" python3 tests/test_validator_e2e.py
+all-tests: test-validator-e2e
 
 # Python API server tests (auth guard, bind-safety guard, devices, key
 # loading). Fenced like test-interop: skip with a warning when the API

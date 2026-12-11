@@ -119,6 +119,7 @@
 #define VIRP_OBS_VALIDATION_DECISION 0x10   /* Response-validator decision, signed by O-Node */
 #define VIRP_OBS_APPROVAL_CHALLENGE 0x11    /* Approval challenge: canonical bytes to sign */
 #define VIRP_OBS_APPROVAL_RESULT    0x12    /* Approval submit result (accepted) */
+#define VIRP_OBS_EXECUTION_RECEIPT  0x13    /* Which chain record an execute request minted */
 
 /* =========================================================================
  * Observation Scope

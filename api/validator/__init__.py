@@ -93,6 +93,7 @@ VIRP_FRAME_VERSION = 0x02
 ONODE_MAX_REQUEST_SIZE = 24576
 VIRP_HEADER_SIZE = 56
 VIRP_OBS_VALIDATION_DECISION = 0x10
+VIRP_OBS_EXECUTION_RECEIPT = 0x13
 
 
 # -- Enums mirroring include/virp_validator.h ------------------------------
@@ -114,6 +115,14 @@ class Violation(IntEnum):
     MANIFEST_MALFORMED = 7
     MANIFEST_TOO_LARGE = 8
     MANIFEST_MISSING = 9
+    # Evidence binding (issue #31): evidence_ref is in the chain but is
+    # not a usable record of an execution on the claimed device.
+    EVIDENCE_NOT_EXECUTION = 10
+    EVIDENCE_WRONG_DEVICE = 11
+    EVIDENCE_NOT_EXECUTED = 12
+    EVIDENCE_BAD_SIGNATURE = 13
+    EVIDENCE_STALE = 14
+    EVIDENCE_TIER = 15
 
 
 # -- Manifest construction helpers -----------------------------------------
@@ -122,8 +131,10 @@ class Violation(IntEnum):
 class Assertion:
     """One per device-state claim the AI makes in this turn's prose.
 
-    `evidence_ref` is the 64-hex SHA-256 of an artifact the O-Node
-    produced this turn. Set to None for explicit "no evidence"; the
+    `evidence_ref` is the `artifact_hash` of the gate_execution record
+    the O-Node wrote for a command it ran on `device` this turn — the
+    value `execute_with_receipt()` returns. Nothing else is accepted as
+    evidence. Set to None for explicit "no evidence"; the
     contract requires either a real ref OR an explicit None, never a
     missing field (though the C parser is lenient and accepts both).
     """
@@ -253,6 +264,97 @@ class ValidationResult:
         )
 
 
+# -- Execution receipt ---------------------------------------------------
+
+@dataclass
+class ExecutionReceipt:
+    """What an execute request with `evidence_receipt` returned.
+
+    `observation` is the first frame, exactly what a plain execute
+    returns (a signed observation, or a 4-byte error). When `recorded`
+    is True, `artifact_hash` is the gate_execution record this request
+    wrote: the only value a manifest may cite as `evidence_ref` for a
+    claim about `device`. `recorded` False means no execution record was
+    written (the command was refused, failed before dispatch, or was an
+    approved apply) and there is nothing to cite.
+    """
+    observation: bytes
+    recorded: bool
+    artifact_hash: Optional[str]
+    chain_entry_hash: Optional[str]
+    session_id: Optional[str]
+    sequence: Optional[int]
+    signature_hex: str
+    verified: bool        # True only if a bridge verified the receipt
+
+
+def execute_with_receipt(device: str,
+                         command: str,
+                         socket_path: str = VIRP_SOCKET,
+                         timeout: float = 60.0,
+                         bridge=None) -> ExecutionReceipt:
+    """Execute `command` on `device` and learn which chain record to cite.
+
+    Sends an ordinary `execute` with `"evidence_receipt": true`. The
+    O-Node replies with its usual response frame followed by a second,
+    signed EXECUTION_RECEIPT frame. As with validate_turn, the receipt is
+    only authoritative when `bridge` verified it (`.verified`); the
+    validator re-checks the cited record itself either way, so a forged
+    receipt can at worst produce a BLOCK.
+    """
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(socket_path)
+        _send_framed(sock, {
+            "action": "execute",
+            "device": device,
+            "command": command,
+            "evidence_receipt": True,
+        })
+        observation = _recv_framed(sock)
+        raw = _recv_framed(sock)
+    finally:
+        sock.close()
+
+    if len(raw) == 0:
+        raise ConnectionError("no execution receipt frame from onode")
+    if len(raw) == 4:
+        err_code = struct.unpack("!I", raw)[0]
+        raise ConnectionError(f"onode error code for receipt: {err_code}")
+
+    obs_type, body, hmac_hex = _parse_observation(raw)
+    if obs_type != VIRP_OBS_EXECUTION_RECEIPT:
+        raise ValueError(
+            f"unexpected obs_type 0x{obs_type:02x}; "
+            f"expected 0x{VIRP_OBS_EXECUTION_RECEIPT:02x}"
+        )
+    doc = json.loads(body.decode("utf-8"))
+    if not isinstance(doc.get("recorded"), bool):
+        raise ValueError("execution receipt has no boolean 'recorded'")
+
+    verified = False
+    if bridge is not None:
+        try:
+            verified = bool(bridge.verify_observation(raw))
+        except Exception:
+            verified = False
+
+    recorded = doc["recorded"]
+    if recorded and doc.get("artifact_type") != "gate_execution":
+        raise ValueError("execution receipt names a non-execution record")
+    return ExecutionReceipt(
+        observation=observation,
+        recorded=recorded,
+        artifact_hash=doc.get("artifact_hash") if recorded else None,
+        chain_entry_hash=doc.get("chain_entry_hash") if recorded else None,
+        session_id=doc.get("session_id") if recorded else None,
+        sequence=int(doc["sequence"]) if recorded else None,
+        signature_hex=hmac_hex,
+        verified=verified,
+    )
+
+
 # -- Main entry point ----------------------------------------------------
 
 def validate_turn(session_id: str,
@@ -364,6 +466,9 @@ __all__ = [
     "sha256_hex",
     "build_manifest",
     "validate_turn",
+    "ExecutionReceipt",
+    "execute_with_receipt",
     "attach_banner",
     "VIRP_OBS_VALIDATION_DECISION",
+    "VIRP_OBS_EXECUTION_RECEIPT",
 ]

@@ -69,6 +69,10 @@ typedef struct {
     char            device[64];
     char            command[1024];
     int32_t         obs_version;            /* 1 = legacy O-Key, 2 = session-bound */
+    bool            evidence_receipt;       /* execute only: also return a
+                                             * signed EXECUTION_RECEIPT frame
+                                             * naming the gate_execution record
+                                             * this request minted (opt-in) */
     char            proposal_id[VIRP_APPROVAL_ID_HEX_LEN + 1]; /* apply/approve ref */
     char            signature[2 * VIRP_APPROVER_SIG_SIZE + 1]; /* approval submit sig (hex) */
     char            key_id[VIRP_APPROVER_KEYID_HEX + 1];       /* approval submit key_id */
@@ -516,6 +520,21 @@ static bool parse_request(const char *json, onode_request_t *req)
      * meaningful; anything else present-but-invalid rejects the request
      * so a client typo cannot silently downgrade to v1.
      */
+    /*
+     * Execution receipt opt-in (issue #34, gap 1). Strictly a JSON
+     * boolean: anything else present rejects the request, so a client
+     * that meant to ask for a receipt and misspelled the value does not
+     * get a response it will misread as "no record was written".
+     */
+    req->evidence_receipt = false;
+    {
+        cJSON *er = cJSON_GetObjectItemCaseSensitive(root, "evidence_receipt");
+        if (er) {
+            if (!cJSON_IsBool(er)) { cJSON_Delete(root); return false; }
+            req->evidence_receipt = cJSON_IsTrue(er);
+        }
+    }
+
     req->obs_version = 1;
     {
         uint64_t v = 0;
@@ -1152,6 +1171,35 @@ static virp_error_t approval_emit_outcome(onode_state_t *state,
  * ========================================================================= */
 static void gate_session_hex(onode_state_t *state, char out[33]);
 
+/*
+ * EXECUTION RECEIPT (issue #34, gap 1).
+ *
+ * The response validator accepts only the gate_execution record as
+ * evidence, and a socket client had no way to learn that record's
+ * artifact_hash: the execute response is the signed observation and
+ * nothing else. The record is written on the worker thread that serves
+ * the request, so the worker remembers the one it wrote here and the
+ * execute handler, when the request asked, sends it back as a second
+ * signed frame.
+ *
+ * Thread-local because one worker serves one request at a time and the
+ * batch fan-out runs its executions on other threads. Cleared by the
+ * handler before every execute, so a receipt can only ever describe the
+ * request being answered.
+ */
+static _Thread_local struct {
+    bool    valid;
+    char    session_id[64];
+    int64_t sequence;
+    char    artifact_hash[65];
+    char    chain_entry_hash[65];
+} exec_receipt;
+
+static void exec_receipt_clear(void)
+{
+    memset(&exec_receipt, 0, sizeof(exec_receipt));
+}
+
 static virp_error_t gate_emit_execution(onode_state_t *state,
                                 const char *device_name,
                                 const virp_driver_t *drv,
@@ -1356,6 +1404,17 @@ static virp_error_t gate_emit_execution(onode_state_t *state,
                             "gate_execution", artifact_id,
                             artifact_hash, body, &ce);
     if (cerr == VIRP_OK) {
+        /* What an evidence_receipt request is told it may cite: the
+         * committed entry, as stored (epoch-scoped session included). */
+        exec_receipt.valid = true;
+        snprintf(exec_receipt.session_id, sizeof(exec_receipt.session_id),
+                 "%s", ce.session_id);
+        exec_receipt.sequence = ce.sequence;
+        snprintf(exec_receipt.artifact_hash,
+                 sizeof(exec_receipt.artifact_hash), "%s", ce.artifact_hash);
+        snprintf(exec_receipt.chain_entry_hash,
+                 sizeof(exec_receipt.chain_entry_hash), "%s",
+                 ce.chain_entry_hash);
         if (!body)
             fprintf(stderr, "[GATE] execution record body could not be "
                     "built; entry %s retains only the commitment\n",
@@ -4623,6 +4682,47 @@ bool onode_uid_request_refused(const onode_state_t *state,
     return false;                       /* uid not in map — unrestricted */
 }
 
+/*
+ * Second frame of an execute response that asked for a receipt. Always
+ * sent when asked, so the client's framing never depends on the outcome:
+ * {"recorded":true, ...} names the gate_execution record this request
+ * wrote; {"recorded":false} says it wrote none (refused, failed before
+ * dispatch, an approved apply — whose closer is an outcome record — or a
+ * node running without a chain). Signed by the O-Key like every other
+ * daemon statement; a client must not act on an unsigned one.
+ */
+static void send_execution_receipt(onode_state_t *state, int client_fd)
+{
+    char json[512];
+    int n;
+    if (exec_receipt.valid)
+        n = snprintf(json, sizeof(json),
+            "{\"recorded\":true,"
+            "\"artifact_type\":\"gate_execution\","
+            "\"session_id\":\"%s\","
+            "\"sequence\":%lld,"
+            "\"artifact_hash\":\"%s\","
+            "\"chain_entry_hash\":\"%s\"}",
+            exec_receipt.session_id, (long long)exec_receipt.sequence,
+            exec_receipt.artifact_hash, exec_receipt.chain_entry_hash);
+    else
+        n = snprintf(json, sizeof(json), "{\"recorded\":false}");
+    if (n < 0 || (size_t)n >= sizeof(json)) {
+        send_framed_error(client_fd, VIRP_ERR_BUFFER_TOO_SMALL);
+        return;
+    }
+    uint8_t buf[VIRP_HEADER_SIZE + 4 + sizeof(json)];
+    size_t len = 0;
+    virp_error_t e = virp_build_observation(buf, sizeof(buf), &len,
+                         state->node_id, onode_next_seq(state),
+                         VIRP_OBS_EXECUTION_RECEIPT, VIRP_SCOPE_LOCAL,
+                         (const uint8_t *)json, (uint16_t)n, &state->okey);
+    if (e == VIRP_OK && len > 0)
+        send_framed(client_fd, buf, len);
+    else
+        send_framed_error(client_fd, e != VIRP_OK ? e : VIRP_ERR_CRYPTO);
+}
+
 static void handle_client(onode_state_t *state, int client_fd,
                           uid_t client_uid)
 {
@@ -4764,6 +4864,7 @@ static void handle_client(onode_state_t *state, int client_fd,
          * and no per-uid action allowlist has to grow — which matters,
          * because ONODE_MAX_UID_ACTIONS is 8 on the deployed home-node
          * binary and its uids already sit at exactly 8. */
+        exec_receipt_clear();
         if (req.device[0] == '\0' && req.command[0] == '\0' &&
             req.proposal_id[0] != '\0') {
             err = onode_apply_obs(state, req.proposal_id, req.obs_version,
@@ -4773,10 +4874,14 @@ static void handle_client(onode_state_t *state, int client_fd,
                 send_framed(client_fd, resp_buf, resp_len);
             else
                 send_framed_error(client_fd, err);
+            if (req.evidence_receipt)
+                send_execution_receipt(state, client_fd);
             break;
         }
         if (req.device[0] == '\0' || req.command[0] == '\0') {
             send_framed_error(client_fd, VIRP_ERR_NULL_PTR);
+            if (req.evidence_receipt)
+                send_execution_receipt(state, client_fd);
             break;
         }
         err = onode_execute_obs_ex(state, req.device, req.command,
@@ -4789,6 +4894,10 @@ static void handle_client(onode_state_t *state, int client_fd,
         else {
             send_framed_error(client_fd, err);
         }
+        /* Opt-in second frame; a request that did not ask gets exactly
+         * the single frame it always has. */
+        if (req.evidence_receipt)
+            send_execution_receipt(state, client_fd);
         break;
 
     case ONODE_ACTION_HEALTH:

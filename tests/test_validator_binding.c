@@ -823,6 +823,251 @@ TEST(test_31_edited_timestamp_is_bad_signature)
 }
 
 /* =========================================================================
+ * #34 gap 1 — a client must be able to LEARN what to cite.
+ *
+ * Everything above reads the execution record's hash out of chain.db,
+ * which a socket client cannot do. An execute request that sets
+ * "evidence_receipt": true gets a second frame after the unchanged
+ * observation: a signed receipt naming the gate_execution record the
+ * daemon just wrote. A request that does not set it gets exactly what it
+ * always got.
+ * ========================================================================= */
+
+/* Send one request and collect up to max_frames framed responses until
+ * the daemon closes the connection. Returns the number of frames. */
+static int vb_request_frames(const char *json, uint8_t frames[][VIRP_MAX_MESSAGE_SIZE],
+                             size_t lens[], int max_frames)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", vb_sock);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    size_t json_len = strlen(json);
+    uint32_t frame_len = htonl((uint32_t)(1 + json_len));
+    uint8_t version = VIRP_FRAME_VERSION;
+    if (send(fd, &frame_len, 4, 0) != 4 || send(fd, &version, 1, 0) != 1 ||
+        send(fd, json, json_len, 0) != (ssize_t)json_len) {
+        close(fd);
+        return -1;
+    }
+    int n = 0;
+    while (n < max_frames) {
+        uint32_t net_rlen;
+        ssize_t r = recv(fd, &net_rlen, 4, MSG_WAITALL);
+        if (r != 4) break;                      /* EOF: no more frames */
+        uint32_t rlen = ntohl(net_rlen);
+        if (rlen > VIRP_MAX_MESSAGE_SIZE) { n = -1; break; }
+        size_t got = 0;
+        while (got < rlen) {
+            ssize_t k = recv(fd, frames[n] + got, rlen - got, 0);
+            if (k <= 0) break;
+            got += (size_t)k;
+        }
+        if (got != rlen) { n = -1; break; }
+        lens[n++] = rlen;
+    }
+    close(fd);
+    return n;
+}
+
+typedef struct {
+    int  ok;                 /* signed, right type, parsed */
+    int  recorded;
+    char artifact_hash[65];
+    char chain_entry_hash[65];
+    char session_id[64];
+    char artifact_type[24];
+    long long sequence;
+} vb_receipt_t;
+
+static void vb_parse_receipt(const uint8_t *msg, size_t len, vb_receipt_t *r)
+{
+    memset(r, 0, sizeof(*r));
+    r->sequence = -1;
+    if (len < VIRP_HEADER_SIZE + 4) return;
+    virp_header_t hdr;
+    if (virp_validate_message(msg, len, &vb_state.okey, &hdr) != VIRP_OK) return;
+    const uint8_t *payload = msg + VIRP_HEADER_SIZE;
+    if (payload[0] != VIRP_OBS_EXECUTION_RECEIPT) return;
+    size_t blen = ((size_t)payload[2] << 8) | payload[3];
+    if (VIRP_HEADER_SIZE + 4 + blen > len) return;
+    cJSON *d = cJSON_ParseWithLength((const char *)payload + 4, blen);
+    if (!d) return;
+    const cJSON *rec = cJSON_GetObjectItemCaseSensitive(d, "recorded");
+    if (cJSON_IsBool(rec)) {
+        r->ok = 1;
+        r->recorded = cJSON_IsTrue(rec);
+        const cJSON *ah = cJSON_GetObjectItemCaseSensitive(d, "artifact_hash");
+        const cJSON *eh = cJSON_GetObjectItemCaseSensitive(d, "chain_entry_hash");
+        const cJSON *si = cJSON_GetObjectItemCaseSensitive(d, "session_id");
+        const cJSON *at = cJSON_GetObjectItemCaseSensitive(d, "artifact_type");
+        const cJSON *sq = cJSON_GetObjectItemCaseSensitive(d, "sequence");
+        if (cJSON_IsString(ah)) snprintf(r->artifact_hash, 65, "%s", ah->valuestring);
+        if (cJSON_IsString(eh)) snprintf(r->chain_entry_hash, 65, "%s", eh->valuestring);
+        if (cJSON_IsString(si)) snprintf(r->session_id, sizeof(r->session_id), "%s", si->valuestring);
+        if (cJSON_IsString(at)) snprintf(r->artifact_type, sizeof(r->artifact_type), "%s", at->valuestring);
+        if (cJSON_IsNumber(sq)) r->sequence = (long long)sq->valuedouble;
+    }
+    cJSON_Delete(d);
+}
+
+static uint8_t vb_frames[3][VIRP_MAX_MESSAGE_SIZE];
+static size_t  vb_frame_lens[3];
+
+TEST(test_receipt_absent_unless_requested)
+{
+    /* The default execute response is byte-shape unchanged: one frame. */
+    int n = vb_request_frames(
+        "{\"action\":\"execute\",\"device\":\"" VB_DEV_A "\","
+        "\"command\":\"show version\"}", vb_frames, vb_frame_lens, 3);
+    ASSERT_EQ(n, 1);
+    virp_header_t hdr;
+    virp_error_t e = virp_validate_message(vb_frames[0], vb_frame_lens[0],
+                                           &vb_state.okey, &hdr);
+    ASSERT_EQ(e, VIRP_OK);
+
+    /* An explicit false is the same as absent. */
+    n = vb_request_frames(
+        "{\"action\":\"execute\",\"device\":\"" VB_DEV_A "\","
+        "\"command\":\"show version\",\"evidence_receipt\":false}",
+        vb_frames, vb_frame_lens, 3);
+    ASSERT_EQ(n, 1);
+}
+
+TEST(test_receipt_names_the_execution_and_is_citable)
+{
+    int n = vb_request_frames(
+        "{\"action\":\"execute\",\"device\":\"" VB_DEV_A "\","
+        "\"command\":\"show version\",\"evidence_receipt\":true}",
+        vb_frames, vb_frame_lens, 3);
+    ASSERT_EQ(n, 2);
+
+    /* Frame 1 is the observation, exactly as without the flag. */
+    virp_header_t hdr;
+    virp_error_t e = virp_validate_message(vb_frames[0], vb_frame_lens[0],
+                                           &vb_state.okey, &hdr);
+    ASSERT_EQ(e, VIRP_OK);
+    int f1_is_output = (vb_frames[0][VIRP_HEADER_SIZE] == VIRP_OBS_DEVICE_OUTPUT);
+    ASSERT_EQ(f1_is_output, 1);
+
+    /* Frame 2 is the signed receipt. */
+    vb_receipt_t r;
+    vb_parse_receipt(vb_frames[1], vb_frame_lens[1], &r);
+    ASSERT_EQ(r.ok, 1);
+    ASSERT_EQ(r.recorded, 1);
+    int type_ok = (strcmp(r.artifact_type, "gate_execution") == 0);
+    int sess_ok = (strcmp(r.session_id, "gate-enforce:" VB_DEV_A) == 0);
+    ASSERT_EQ(type_ok, 1);
+    ASSERT_EQ(sess_ok, 1);
+
+    /* It names the record the daemon actually wrote... */
+    char db_hash[65];
+    int got = vb_latest_hash("gate-enforce:" VB_DEV_A, "gate_execution", db_hash);
+    ASSERT_EQ(got, 0);
+    int same = (strcmp(db_hash, r.artifact_hash) == 0);
+    ASSERT_EQ(same, 1);
+    int eh_ok = (strlen(r.chain_entry_hash) == 64);
+    ASSERT_EQ(eh_ok, 1);
+
+    /* ...and citing it, with nothing read from chain.db, PASSES. */
+    vb_verdict_t v;
+    vb_validate("turn-receipt", "turn-receipt", VB_DEV_A, "state_read",
+                r.artifact_hash, &v);
+    vb_show("cited from receipt", &v);
+    int passed = vb_is_pass(&v);
+    ASSERT_EQ(passed, 1);
+}
+
+TEST(test_receipt_says_not_recorded_when_nothing_executed)
+{
+    /* A refused RED command mints a gate_rejection, never an execution. */
+    int n = vb_request_frames(
+        "{\"action\":\"execute\",\"device\":\"" VB_DEV_A "\","
+        "\"command\":\"reload now\",\"evidence_receipt\":true}",
+        vb_frames, vb_frame_lens, 3);
+    ASSERT_EQ(n, 2);
+    vb_receipt_t r;
+    vb_parse_receipt(vb_frames[1], vb_frame_lens[1], &r);
+    ASSERT_EQ(r.ok, 1);
+    ASSERT_EQ(r.recorded, 0);
+    int no_hash = (r.artifact_hash[0] == '\0' && r.chain_entry_hash[0] == '\0');
+    ASSERT_EQ(no_hash, 1);
+
+    /* An unknown device: an error frame, then an honest empty receipt. */
+    n = vb_request_frames(
+        "{\"action\":\"execute\",\"device\":\"NOPE\","
+        "\"command\":\"show version\",\"evidence_receipt\":true}",
+        vb_frames, vb_frame_lens, 3);
+    ASSERT_EQ(n, 2);
+    vb_parse_receipt(vb_frames[1], vb_frame_lens[1], &r);
+    ASSERT_EQ(r.ok, 1);
+    ASSERT_EQ(r.recorded, 0);
+}
+
+/* A receipt is a pointer, not a verdict: an execution that did not run is
+ * still recorded and still receipted, and citing it still BLOCKs. And a
+ * receipt from one request never leaks into the next. */
+TEST(test_receipt_is_not_a_verdict_and_does_not_leak)
+{
+    virp_driver_mock_set_declared_refusal("SW3#show version\nrefused");
+    int n = vb_request_frames(
+        "{\"action\":\"execute\",\"device\":\"" VB_DEV_A "\","
+        "\"command\":\"show version\",\"evidence_receipt\":true}",
+        vb_frames, vb_frame_lens, 3);
+    virp_driver_mock_set_declared_refusal(NULL);
+    ASSERT_EQ(n, 2);
+    vb_receipt_t r;
+    vb_parse_receipt(vb_frames[1], vb_frame_lens[1], &r);
+    ASSERT_EQ(r.ok, 1);
+    ASSERT_EQ(r.recorded, 1);
+    vb_verdict_t v;
+    vb_validate("turn-receipt-ne", "turn-receipt-ne", VB_DEV_A, "state_read",
+                r.artifact_hash, &v);
+    int blocked = vb_is_block_with(&v, VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTED);
+    ASSERT_EQ(blocked, 1);
+
+    /* The very next request, refused, must not inherit that receipt. */
+    char prev[65];
+    memcpy(prev, r.artifact_hash, 65);
+    n = vb_request_frames(
+        "{\"action\":\"execute\",\"device\":\"" VB_DEV_A "\","
+        "\"command\":\"reload now\",\"evidence_receipt\":true}",
+        vb_frames, vb_frame_lens, 3);
+    ASSERT_EQ(n, 2);
+    vb_parse_receipt(vb_frames[1], vb_frame_lens[1], &r);
+    ASSERT_EQ(r.ok, 1);
+    ASSERT_EQ(r.recorded, 0);
+}
+
+TEST(test_receipt_flag_must_be_boolean)
+{
+    static const char *const bad[] = { "\"true\"", "1", "null", "\"yes\"" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char json[256];
+        snprintf(json, sizeof(json),
+            "{\"action\":\"execute\",\"device\":\"" VB_DEV_A "\","
+            "\"command\":\"show version\",\"evidence_receipt\":%s}", bad[i]);
+        char before[65] = "", after[65] = "";
+        vb_latest_hash("gate-enforce:" VB_DEV_A, "gate_execution", before);
+        int n = vb_request_frames(json, vb_frames, vb_frame_lens, 3);
+        vb_latest_hash("gate-enforce:" VB_DEV_A, "gate_execution", after);
+        /* Rejected as a bad request: one 4-byte error, nothing executed. */
+        ASSERT_EQ(n, 1);
+        ASSERT_EQ((int)vb_frame_lens[0], 4);
+        int untouched = (strcmp(before, after) == 0);
+        ASSERT_EQ(untouched, 1);
+    }
+}
+
+/* =========================================================================
  * Combined — the inversion Snow describes in #34.
  *
  * Same daemon, same device, same claim type. Evidence the requester wrote
@@ -895,6 +1140,12 @@ int main(void)
     RUN_TEST(test_31_tampered_hmac_is_bad_signature);
     RUN_TEST(test_31_tampered_body_is_bad_signature);
     RUN_TEST(test_31_edited_timestamp_is_bad_signature);
+    printf("\n[execution receipt]\n");
+    RUN_TEST(test_receipt_absent_unless_requested);
+    RUN_TEST(test_receipt_names_the_execution_and_is_citable);
+    RUN_TEST(test_receipt_says_not_recorded_when_nothing_executed);
+    RUN_TEST(test_receipt_is_not_a_verdict_and_does_not_leak);
+    RUN_TEST(test_receipt_flag_must_be_boolean);
     printf("\n[combined]\n");
     RUN_TEST(test_combined_self_written_blocks_and_real_execution_passes);
 

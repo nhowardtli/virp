@@ -223,6 +223,35 @@ its own code:
    not after it. The window is a compile-time constant; there is no
    runtime setting.
 
+### 5b. Learning what to cite: the execution receipt
+
+A socket client cannot read chain.db, so an `execute` request may set
+`"evidence_receipt": true` (a strict JSON boolean; any other value
+rejects the request). The O-Node then sends two frames instead of one:
+
+1. the usual response, byte-for-byte what a request without the field
+   gets (a signed observation, or a 4-byte error);
+2. a signed observation of type `VIRP_OBS_EXECUTION_RECEIPT` (`0x13`)
+   whose payload is JSON:
+
+```json
+{"recorded": true, "artifact_type": "gate_execution",
+ "session_id": "gate-enforce:r1", "sequence": 7,
+ "artifact_hash": "<64-hex>", "chain_entry_hash": "<64-hex>"}
+```
+
+or `{"recorded": false}` when the request wrote no execution record (the
+command was refused, failed before dispatch, or was an approved apply,
+whose closer is an `outcome` record). The second frame is always sent
+when asked for, so framing never depends on the outcome. A request that
+does not set the field gets exactly the one frame it always has.
+
+`artifact_hash` is the value to put in `evidence_ref` and
+`tool_call_refs`. The receipt is a pointer, not a verdict: it is issued
+for a record of an execution that did not run, too, and the validator
+re-checks the cited record itself (section 5a) whatever the receipt
+said. `api.validator.execute_with_receipt()` implements the client side.
+
 Consequences for the AI layer:
 
 - Cite the `artifact_hash` of the `gate_execution` record. A registered
