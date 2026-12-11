@@ -1142,14 +1142,25 @@ static void test_run_turn_on_epoch_node(void)
         ASSERT(validator_commit_decision(&st, &fm, &fr) != VIRP_OK,
                "commit under a foreign epoch refused");
         sqlite3_stmt *q = NULL;
-        ASSERT(sqlite3_prepare_v2(st.db, "SELECT COUNT(*) FROM chain_entries "
-            "WHERE artifact_type='validation' AND session_id LIKE "
-            "'gate-enforce:sw3%'", -1, &q, NULL) == SQLITE_OK, "prepare");
+        /* CITED, NOT WRITTEN (security review M5): a turn that names the
+         * gate session reads its evidence there, and its decision is
+         * recorded under validation:<subject> in this node's epoch.
+         * Nothing of type `validation` is in the gate session at all. */
+        ASSERT(sqlite3_prepare_v2(st.db, "SELECT "
+            "(SELECT COUNT(*) FROM chain_entries WHERE artifact_type='validation' "
+            " AND session_id LIKE 'gate-enforce:%'),"
+            "(SELECT COUNT(*) FROM chain_entries WHERE artifact_type='validation' "
+            " AND session_id = 'validation:sw3@e7'),"
+            "(SELECT COUNT(*) FROM chain_entries WHERE artifact_type='validation' "
+            " AND session_id LIKE 'validation:%')", -1, &q, NULL) == SQLITE_OK, "prepare");
         ASSERT(sqlite3_step(q) == SQLITE_ROW, "step");
-        int rows = sqlite3_column_int(q, 0);
+        int in_gate = sqlite3_column_int(q, 0);
+        int in_val = sqlite3_column_int(q, 1), in_any_val = sqlite3_column_int(q, 2);
         sqlite3_finalize(q);
-        /* Exactly the two legitimate commits above (base and @e7 forms). */
-        ASSERT(rows == 2, "no decision written under the wrong session");
+        ASSERT(in_gate == 0, "no decision written into the gate session");
+        /* Exactly the two legitimate commits above (base and @e7 forms);
+         * the foreign-epoch one wrote nowhere. */
+        ASSERT(in_val == 2 && in_any_val == 2, "no decision written under the wrong session");
     }
     virp_chain_destroy(&st);
 

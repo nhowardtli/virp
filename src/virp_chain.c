@@ -108,6 +108,7 @@ static const virp_native_session_def_t NATIVE_SESSIONS[] = {
     { VIRP_NATIVE_SESSION_GATE_ENFORCE,   "gate-enforce",   true  },
     { VIRP_NATIVE_SESSION_GATE_SEPARATOR, "gate-separator", false },
     { VIRP_NATIVE_SESSION_NODE_CONFIG,    "node-config",    true  },
+    { VIRP_NATIVE_SESSION_VALIDATION,     "validation",     true  },
 };
 
 const virp_native_session_def_t *

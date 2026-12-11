@@ -325,6 +325,13 @@ virp_error_t validator_evaluate_at(virp_chain_state_t *chain,
  * manifest->session_id. Populates result->chain_entry_hash,
  * result->chain_sequence, and result->artifact_hash.
  */
+/* The session a decision for a turn naming `manifest_session` is recorded
+ * under: "validation:<subject>" when the turn names one of the daemon's
+ * native sessions (which it may cite but not write into), else the named
+ * session itself. Base form, no epoch. 0 on success, -1 if it does not fit. */
+int validator_decision_session(const char *manifest_session,
+                               char *out, size_t out_len);
+
 virp_error_t validator_commit_decision(virp_chain_state_t *chain,
                                        const validator_manifest_t *manifest,
                                        validator_result_t *result);

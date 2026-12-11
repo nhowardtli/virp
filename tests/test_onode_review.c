@@ -1343,6 +1343,7 @@ static void t_M5_reserved_sessions_refused_externally(void)
         "gate-enforce:" FX_DEV, "gate-separator:" FX_DEV,
         "gate-separator:_unknown", "approval:" FX_DEV,
         "node-config:5EC00001", "gate-enforce:",
+        "validation:" FX_DEV, "validation:",
     };
     for (size_t i = 0; i < sizeof(RESERVED) / sizeof(RESERVED[0]); i++) {
         char msg[160];
@@ -1354,15 +1355,29 @@ static void t_M5_reserved_sessions_refused_externally(void)
               "and nothing was appended there");
     }
 
+    /* validate_turn may NAME a daemon session — issue #34: that is where
+     * the executions a turn cites live — but its `validation` entry must
+     * not LAND there. (These manifests are incomplete, so the decision is
+     * a block recorded under the request's fallback session; the complete
+     * -manifest case is in tests/test_validator_binding.c.) */
     CHECK(fx_ask(st, me, m5_validate("gate-enforce:" FX_DEV, "turn-1"))
+              == VIRP_OK,
+          "validate_turn naming gate-enforce:<device> is accepted");
+    CHECK(fx_session_entries(fx, "gate-enforce:" FX_DEV) == 0,
+          "and wrote nothing into gate-enforce:<device>");
+    CHECK(fx_session_entries(fx, "validation:" FX_DEV) == 1,
+          "its decision is recorded under validation:<device> instead");
+    CHECK(fx_ask(st, me, m5_validate("approval:" FX_DEV, "approval:" FX_DEV))
+              == VIRP_OK &&
+          fx_session_entries(fx, "approval:" FX_DEV) == 0 &&
+          fx_session_entries(fx, "validation:" FX_DEV) == 2,
+          "the same for an approval session: named, not written");
+    /* A reserved name the validator would write to AS NAMED is refused. */
+    CHECK(fx_ask(st, me, m5_validate("gate-enforce:", "turn-1"))
               == VIRP_ERR_ACTION_FORBIDDEN,
-          "validate_turn with a reserved fallback session is refused");
-    CHECK(fx_ask(st, me, m5_validate("turn-1", "approval:" FX_DEV))
-              == VIRP_ERR_ACTION_FORBIDDEN,
-          "validate_turn whose MANIFEST names a reserved session is refused");
-    CHECK(fx_session_entries(fx, "approval:" FX_DEV) == 0 &&
-          fx_session_entries(fx, "gate-enforce:" FX_DEV) == 0,
-          "and no validation entry landed in either");
+          "a native prefix with no subject is refused");
+    CHECK(fx_session_entries(fx, "gate-enforce:") == 0,
+          "and nothing was appended there");
     CHECK(fx_ask(st, me, m5_validate("turn-1", "turn-1"))
               != VIRP_ERR_ACTION_FORBIDDEN,
           "validate_turn on an ordinary session is not refused by this gate");
@@ -1373,6 +1388,9 @@ static void t_M5_reserved_sessions_refused_externally(void)
           "with a native epoch set, a session ending @<epoch> is refused");
     CHECK(fx_ask(st, me, m5_append("anything@ep2")) == VIRP_OK,
           "a different suffix is just a session id");
+    CHECK(fx_ask(st, me, m5_validate("anything@ep1", "anything@ep1"))
+              == VIRP_ERR_ACTION_FORBIDDEN,
+          "validate_turn that would write to a plain name ending @<epoch> is refused");
     st->chain.native_epoch[0] = '\0';
 
     /* Reading the daemon's sessions stays allowed. */

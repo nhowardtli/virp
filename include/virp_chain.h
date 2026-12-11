@@ -714,6 +714,11 @@ typedef enum {
     VIRP_NATIVE_SESSION_GATE_ENFORCE,
     VIRP_NATIVE_SESSION_GATE_SEPARATOR,
     VIRP_NATIVE_SESSION_NODE_CONFIG,
+    /* validate_turn decisions about a turn that names one of the sessions
+     * above. The decision is the daemon's record, and it is NOT written
+     * into the gate/approval/config session it is about (security review
+     * M5): "validation:<subject>" holds it instead. */
+    VIRP_NATIVE_SESSION_VALIDATION,
     VIRP_NATIVE_SESSION_KIND_COUNT
 } virp_native_session_kind_t;
 

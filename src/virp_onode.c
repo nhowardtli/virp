@@ -5850,13 +5850,19 @@ static fed_cite_kind_t fed_outcome_citation(const char *body,
 static bool onode_session_id_is_daemon_reserved(const onode_state_t *state,
                                                 const char *session_id)
 {
-    static const char *const PREFIXES[] = {
-        "gate-enforce:", "gate-separator:", "approval:", "node-config:",
-    };
     if (!session_id) return false;
-    for (size_t i = 0; i < sizeof(PREFIXES) / sizeof(PREFIXES[0]); i++)
-        if (strncmp(session_id, PREFIXES[i], strlen(PREFIXES[i])) == 0)
+    /* Every "<prefix>:" in the native session table (virp_chain.c) — the
+     * one list of sessions the daemon writes for itself — whatever
+     * follows the colon, well-formed or not. Read from the table rather
+     * than repeated here, so a kind added there is reserved here. */
+    for (int k = 0; k < VIRP_NATIVE_SESSION_KIND_COUNT; k++) {
+        const virp_native_session_def_t *d =
+            virp_chain_native_session_def((virp_native_session_kind_t)k);
+        if (!d) continue;
+        size_t pl = strlen(d->prefix);
+        if (strncmp(session_id, d->prefix, pl) == 0 && session_id[pl] == ':')
             return true;
+    }
 
     const char *epoch = state->chain_enabled ? state->chain.native_epoch : "";
     if (epoch[0]) {
@@ -7715,23 +7721,47 @@ static void handle_client(onode_state_t *state, int client_fd,
         cJSON *mani  = cJSON_GetObjectItemCaseSensitive(root, "manifest");
         cJSON *prose = cJSON_GetObjectItemCaseSensitive(root, "prose");
 
-        /* The validator appends its `validation` entry to the session the
-         * MANIFEST names, falling back to the request's session_id. Both
-         * are caller-chosen, so both are held out of the daemon's own
-         * sessions (M5) before the validator runs. The manifest's field
-         * is read the way validator_parse_manifest reads it: a root-level
-         * string member. */
+        /* CITE, NOT WRITE (M5 x issue #34).
+         *
+         * The manifest's session_id — and the request's, as its fallback
+         * — may NAME one of the daemon's own sessions: that is where the
+         * executions a turn cites are recorded, and #34 requires every
+         * name the daemon emits to be accepted. What M5 forbids is the
+         * validator's `validation` entry LANDING there. The validator
+         * records a decision under validator_decision_session(): for a
+         * well-formed native name that is "validation:<subject>", never
+         * the session named.
+         *
+         * So the check is on where the decision WOULD BE WRITTEN. A name
+         * that is reserved but would be written to as-is — a plain token
+         * ending in this node's "@<epoch>", or a native prefix with a
+         * subject the table does not accept — is still refused. The
+         * manifest's field is read the way validator_parse_manifest reads
+         * it: a root-level string member. */
         {
             const cJSON *msid = cJSON_IsObject(mani)
                 ? cJSON_GetObjectItemCaseSensitive(mani, "session_id") : NULL;
-            const char *msid_s = (cJSON_IsString(msid) && msid->valuestring)
-                                 ? msid->valuestring : NULL;
-            if (onode_session_id_is_daemon_reserved(state, req.session_id) ||
-                onode_session_id_is_daemon_reserved(state, msid_s)) {
+            const char *named[2] = {
+                req.session_id,
+                (cJSON_IsString(msid) && msid->valuestring)
+                    ? msid->valuestring : NULL };
+            const char *bad = NULL;
+            for (int i = 0; i < 2 && !bad; i++) {
+                if (!named[i] ||
+                    !onode_session_id_is_daemon_reserved(state, named[i]))
+                    continue;
+                char target[VALIDATOR_SESSION_ID_MAX];
+                virp_native_session_parts_t tp;
+                if (validator_decision_session(named[i], target,
+                                               sizeof(target)) != 0 ||
+                    !virp_chain_native_session_parse(target, &tp) ||
+                    tp.kind != VIRP_NATIVE_SESSION_VALIDATION)
+                    bad = named[i];
+            }
+            if (bad) {
                 fprintf(stderr, "[O-Node] validate_turn REJECTED: the "
                         "session it would record under ('%s') is one of "
-                        "the daemon's own (uid=%u)\n",
-                        msid_s ? msid_s : req.session_id,
+                        "the daemon's own (uid=%u)\n", bad,
                         (unsigned)client_uid);
                 cJSON_Delete(root);
                 send_framed_error(client_fd, VIRP_ERR_ACTION_FORBIDDEN);

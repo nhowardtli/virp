@@ -685,6 +685,38 @@ static bool session_writable(const virp_chain_state_t *chain, const char *sid)
            strcmp(parts.epoch, chain->native_epoch) == 0;
 }
 
+/*
+ * WHERE THE DECISION IS RECORDED (issue #34 x security review M5).
+ *
+ * A manifest may NAME any session the daemon writes — "gate-enforce:SW3"
+ * is where the executions it cites live, and #34 requires that name be
+ * accepted. Naming a session is not permission to write into it: the
+ * daemon's own sessions hold the daemon's record of what it refused and
+ * executed, and a `validation` entry there is a caller-triggered record
+ * interleaved with the gate's (M5).
+ *
+ * So a turn that names a native session has its decision recorded under
+ * "validation:<subject>" — a daemon session of its own, same subject —
+ * and never under the session it named. The canonical decision still
+ * carries the manifest's session_id, so the record says what was named.
+ * A plain token is the caller's own session and is written as named.
+ * The base name is produced (no epoch): the append path adds this node's
+ * epoch itself.
+ */
+int validator_decision_session(const char *manifest_session,
+                               char *out, size_t out_len)
+{
+    if (!manifest_session || !out || out_len == 0) return -1;
+    virp_native_session_parts_t parts;
+    int w;
+    if (virp_chain_native_session_parse(manifest_session, &parts))
+        w = virp_chain_native_session_name(VIRP_NATIVE_SESSION_VALIDATION,
+                                           parts.subject, out, out_len);
+    else
+        w = snprintf(out, out_len, "%s", manifest_session);
+    return (w < 0 || (size_t)w >= out_len) ? -1 : 0;
+}
+
 virp_error_t validator_commit_decision(virp_chain_state_t *chain,
                                        const validator_manifest_t *manifest,
                                        validator_result_t *result)
@@ -717,24 +749,10 @@ virp_error_t validator_commit_decision(virp_chain_state_t *chain,
     (void)snprintf(artifact_id, sizeof(artifact_id),
                    "val-%.16s", result->artifact_hash);
 
-    /* A manifest may name a native session as stored ("...@<epoch>").
-     * The append path adds the epoch itself and refuses a name that
-     * already carries one, so hand it the base name; the check above
-     * established the epoch is this node's own. */
     char commit_session[VALIDATOR_SESSION_ID_MAX];
-    (void)snprintf(commit_session, sizeof(commit_session), "%s",
-                   manifest->session_id);
-    {
-        virp_native_session_parts_t parts;
-        if (virp_chain_native_session_parse(manifest->session_id, &parts) &&
-            parts.epoch[0] != '\0') {
-            int w = virp_chain_native_session_name(parts.kind, parts.subject,
-                                                   commit_session,
-                                                   sizeof(commit_session));
-            if (w < 0 || (size_t)w >= sizeof(commit_session))
-                return VIRP_ERR_INVALID_LENGTH;
-        }
-    }
+    if (validator_decision_session(manifest->session_id, commit_session,
+                                   sizeof(commit_session)) != 0)
+        return VIRP_ERR_INVALID_LENGTH;
 
     virp_chain_entry_t entry;
     virp_error_t err = virp_chain_append(chain,
