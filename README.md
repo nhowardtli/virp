@@ -343,6 +343,11 @@ Yes. VIRP is a protocol and a reference implementation. IronClaw is one consumer
 
 ## Documentation
 
+- **[Supported profile and capability table](docs/SUPPORTED-PROFILE.md)** —
+  start here: what is supported today, required daemon flags and files,
+  wire versions and clients, what verification does and does not
+  establish, test and qualification status, and migration requirements.
+
 | Topic | Location |
 |---|---|
 | Protocol specification | [`docs/VIRP-SPEC-RFC-v2.md`](docs/VIRP-SPEC-RFC-v2.md) |

@@ -564,15 +564,96 @@ TEST(test_31_yellow_execution_passes)
 {
     virp_trust_tier_t saved = vb_state.gate_max_tier;
     vb_state.gate_max_tier = VIRP_TIER_YELLOW;
-    char ev[65];
+    char ev[65], failed[65];
+    /* The mock driver does not implement this command and reports
+     * failure: a change that RAN and FAILED is evidence against the
+     * claim, with its own code. */
+    int rf = vb_exec_record(VB_DEV_A, "clear counters", failed);
+    /* The same command, accepted by the device. */
+    virp_driver_mock_set_output("SW3#clear counters\ncounters cleared");
     int rc = vb_exec_record(VB_DEV_A, "clear counters", ev);
+    virp_driver_mock_set_output(NULL);
     vb_state.gate_max_tier = saved;
+    ASSERT_EQ(rf, 0);
     ASSERT_EQ(rc, 0);
     vb_verdict_t v;
     vb_validate("turn-yellow", "turn-yellow", VB_DEV_A, "state_change", ev, &v);
     vb_show("YELLOW execution", &v);
     int passed = vb_is_pass(&v);
     ASSERT_EQ(passed, 1);
+
+    vb_validate("turn-yellow", "turn-yellow", VB_DEV_A, "state_change", failed, &v);
+    vb_show("YELLOW execution the device failed", &v);
+    int refuted = vb_is_block_with(&v, VALIDATOR_VIOLATION_EVIDENCE_COMMAND_FAILED);
+    ASSERT_EQ(refuted, 1);
+
+    /* Kind: the successful change is not a reading of state, and a read
+     * is not evidence of a change. */
+    vb_validate("turn-yellow", "turn-yellow", VB_DEV_A, "state_read", ev, &v);
+    int k1 = vb_is_block_with(&v, VALIDATOR_VIOLATION_EVIDENCE_KIND_MISMATCH);
+    ASSERT_EQ(k1, 1);
+    char read_ev[65];
+    int rr = vb_exec_record(VB_DEV_A, "show version", read_ev);
+    ASSERT_EQ(rr, 0);
+    vb_validate("turn-yellow", "turn-yellow", VB_DEV_A, "config_change", read_ev, &v);
+    vb_show("read cited for config_change", &v);
+    int k2 = vb_is_block_with(&v, VALIDATOR_VIOLATION_EVIDENCE_KIND_MISMATCH);
+    ASSERT_EQ(k2, 1);
+}
+
+/* Review counterexample A, through the socket: fabricated factual prose
+ * with a correct hash and assertions=[] must not come back "pass", and
+ * the signed response must say what was and was not established. */
+TEST(test_3a_empty_assertions_is_no_claims_checked_not_pass)
+{
+    const char *prose = "The core switch is healthy and BGP is established.";
+    char ph[65];
+    gr_sha256_hex(prose, ph);
+    char json[1024];
+    snprintf(json, sizeof(json),
+        "{\"action\":\"validate_turn\",\"session_id\":\"turn-3a\","
+        "\"prose\":\"%s\",\"manifest\":{\"session_id\":\"turn-3a\","
+        "\"prose_hash\":\"%s\",\"tool_call_refs\":[],\"assertions\":[]}}",
+        prose, ph);
+    static uint8_t resp[VIRP_MAX_MESSAGE_SIZE];
+    ssize_t rn = vb_request(json, resp, sizeof(resp));
+    int got = (rn > (ssize_t)(VIRP_HEADER_SIZE + 4));
+    ASSERT_EQ(got, 1);
+    virp_header_t hdr;
+    virp_error_t ve = virp_validate_message(resp, (size_t)rn, &vb_state.okey, &hdr);
+    ASSERT_EQ(ve, VIRP_OK);
+    const uint8_t *payload = resp + VIRP_HEADER_SIZE;
+    size_t blen = ((size_t)payload[2] << 8) | payload[3];
+    cJSON *d = cJSON_ParseWithLength((const char *)payload + 4, blen);
+    int parsed = (d != NULL);
+    ASSERT_EQ(parsed, 1);
+    const cJSON *dec = cJSON_GetObjectItemCaseSensitive(d, "decision");
+    const cJSON *ver = cJSON_GetObjectItemCaseSensitive(d, "verdict");
+    const cJSON *vv  = cJSON_GetObjectItemCaseSensitive(d, "verdict_version");
+    const cJSON *pv  = cJSON_GetObjectItemCaseSensitive(d, "prose_verified");
+    const cJSON *tv  = cJSON_GetObjectItemCaseSensitive(d, "turn_violation");
+    const cJSON *cc  = cJSON_GetObjectItemCaseSensitive(d, "claims_checked");
+    const cJSON *gu  = cJSON_GetObjectItemCaseSensitive(d, "guarantee");
+    int not_pass = cJSON_IsString(dec) && strcmp(dec->valuestring, "pass") != 0;
+    int is_warn  = cJSON_IsString(dec) && strcmp(dec->valuestring, "warn") == 0;
+    int verdict_ok = cJSON_IsString(ver) &&
+                     strcmp(ver->valuestring, "no_claims_checked") == 0;
+    int version_ok = cJSON_IsNumber(vv) && vv->valueint == VALIDATOR_VERDICT_VERSION;
+    int prose_false = cJSON_IsFalse(pv);
+    int code_ok = cJSON_IsNumber(tv) &&
+                  tv->valueint == VALIDATOR_VIOLATION_NO_CLAIMS_CHECKED;
+    int zero_checked = cJSON_IsNumber(cc) && cc->valueint == 0;
+    int scope_ok = cJSON_IsString(gu) &&
+                   strcmp(gu->valuestring, "evidence_binding_only") == 0;
+    cJSON_Delete(d);
+    ASSERT_EQ(not_pass, 1);
+    ASSERT_EQ(is_warn, 1);
+    ASSERT_EQ(verdict_ok, 1);
+    ASSERT_EQ(version_ok, 1);
+    ASSERT_EQ(prose_false, 1);
+    ASSERT_EQ(code_ok, 1);
+    ASSERT_EQ(zero_checked, 1);
+    ASSERT_EQ(scope_ok, 1);
 }
 
 /* =========================================================================
@@ -886,6 +967,13 @@ typedef struct {
     char session_id[64];
     char artifact_type[24];
     long long sequence;
+    /* observation binding */
+    int  obs_bound;
+    char frame_sha256[65];
+    long long frame_len;
+    char frame_entry_hash[65];
+    char frame_session_id[64];
+    char frame_artifact_type[24];
 } vb_receipt_t;
 
 static void vb_parse_receipt(const uint8_t *msg, size_t len, vb_receipt_t *r)
@@ -915,6 +1003,21 @@ static void vb_parse_receipt(const uint8_t *msg, size_t len, vb_receipt_t *r)
         if (cJSON_IsString(si)) snprintf(r->session_id, sizeof(r->session_id), "%s", si->valuestring);
         if (cJSON_IsString(at)) snprintf(r->artifact_type, sizeof(r->artifact_type), "%s", at->valuestring);
         if (cJSON_IsNumber(sq)) r->sequence = (long long)sq->valuedouble;
+        const cJSON *ob = cJSON_GetObjectItemCaseSensitive(d, "observation");
+        if (cJSON_IsObject(ob)) {
+            const cJSON *b  = cJSON_GetObjectItemCaseSensitive(ob, "bound");
+            const cJSON *fs = cJSON_GetObjectItemCaseSensitive(ob, "frame_sha256");
+            const cJSON *fl = cJSON_GetObjectItemCaseSensitive(ob, "frame_len");
+            const cJSON *fe = cJSON_GetObjectItemCaseSensitive(ob, "chain_entry_hash");
+            const cJSON *fi = cJSON_GetObjectItemCaseSensitive(ob, "session_id");
+            const cJSON *ft = cJSON_GetObjectItemCaseSensitive(ob, "artifact_type");
+            r->obs_bound = cJSON_IsTrue(b);
+            if (cJSON_IsString(fs)) snprintf(r->frame_sha256, 65, "%s", fs->valuestring);
+            if (cJSON_IsNumber(fl)) r->frame_len = (long long)fl->valuedouble;
+            if (cJSON_IsString(fe)) snprintf(r->frame_entry_hash, 65, "%s", fe->valuestring);
+            if (cJSON_IsString(fi)) snprintf(r->frame_session_id, sizeof(r->frame_session_id), "%s", fi->valuestring);
+            if (cJSON_IsString(ft)) snprintf(r->frame_artifact_type, sizeof(r->frame_artifact_type), "%s", ft->valuestring);
+        }
     }
     cJSON_Delete(d);
 }
@@ -1047,6 +1150,168 @@ TEST(test_receipt_is_not_a_verdict_and_does_not_leak)
     ASSERT_EQ(r.recorded, 0);
 }
 
+/* =========================================================================
+ * Daemon-owned observation binding (review finding 1). The frame a caller
+ * receives is committed in the chain BY THE DAEMON, in a record no socket
+ * client can mint, and the receipt lets the caller check that the bytes
+ * it holds are the bytes that were bound.
+ * ========================================================================= */
+
+static int vb_count_type(const char *type)
+{
+    sqlite3 *db = NULL;
+    int rows = -1;
+    if (sqlite3_open_v2(vb_db, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM chain_entries WHERE "
+                "artifact_type = ?", -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, type, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(st) == SQLITE_ROW) rows = sqlite3_column_int(st, 0);
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return rows;
+}
+
+/* The stored body of the newest `type` entry in `session`. */
+static int vb_latest_body(const char *session, const char *type,
+                          char *body, size_t cap)
+{
+    sqlite3 *db = NULL;
+    int rc = -1;
+    if (sqlite3_open_v2(vb_db, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db,
+                "SELECT a.artifact_content FROM chain_entries e "
+                "JOIN artifacts a ON a.artifact_id = e.artifact_id "
+                " AND a.artifact_hash = e.artifact_hash "
+                "WHERE e.session_id = ? AND e.artifact_type = ? "
+                "ORDER BY e.sequence DESC LIMIT 1", -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, session, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, type, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                snprintf(body, cap, "%s", (const char *)sqlite3_column_text(st, 0));
+                rc = 0;
+            }
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return rc;
+}
+
+TEST(test_frame_binding_commits_the_exact_frame_returned)
+{
+    /* On R2: its gate session has not been deliberately corrupted by the
+     * authenticity tests above, so whole-session verification means
+     * something here. */
+    int frames_before = vb_count_type("gate_frame");
+    int n = vb_request_frames(
+        "{\"action\":\"execute\",\"device\":\"" VB_DEV_B "\","
+        "\"command\":\"show version\",\"evidence_receipt\":true}",
+        vb_frames, vb_frame_lens, 3);
+    ASSERT_EQ(n, 2);
+    vb_receipt_t r;
+    vb_parse_receipt(vb_frames[1], vb_frame_lens[1], &r);
+    ASSERT_EQ(r.ok, 1);
+    ASSERT_EQ(r.recorded, 1);
+    ASSERT_EQ(r.obs_bound, 1);
+
+    /* The receipt's digest is the digest of the bytes actually received. */
+    char got[65];
+    ca_sha256_hex_bin(vb_frames[0], vb_frame_lens[0], got);
+    int same = (strcmp(got, r.frame_sha256) == 0);
+    ASSERT_EQ(same, 1);
+    ASSERT_EQ((int)r.frame_len, (int)vb_frame_lens[0]);
+    int type_ok = (strcmp(r.frame_artifact_type, "gate_frame") == 0);
+    int sess_ok = (strcmp(r.frame_session_id, "gate-enforce:" VB_DEV_B) == 0);
+    ASSERT_EQ(type_ok, 1);
+    ASSERT_EQ(sess_ok, 1);
+
+    /* Exactly one binding record was written, in the device's session,
+     * and its body ties the frame to the execution the receipt names. */
+    int frames_after = vb_count_type("gate_frame");
+    ASSERT_EQ(frames_after, frames_before + 1);
+    static char body[2048];
+    int have = vb_latest_body("gate-enforce:" VB_DEV_B, "gate_frame",
+                              body, sizeof(body));
+    ASSERT_EQ(have, 0);
+    int names_frame = (strstr(body, r.frame_sha256) != NULL);
+    int names_exec  = (strstr(body, r.chain_entry_hash) != NULL);
+    int no_output   = (strstr(body, "show version") == NULL);
+    ASSERT_EQ(names_frame, 1);
+    ASSERT_EQ(names_exec, 1);
+    ASSERT_EQ(no_output, 1);    /* a digest, never the command or output */
+
+    /* The device session, binding record included, still verifies. */
+    virp_chain_verify_result_t vr;
+    virp_error_t ve = virp_chain_verify_session(&vb_state.chain,
+                          "gate-enforce:" VB_DEV_B, &vr);
+    ASSERT_EQ(ve, VIRP_OK);
+    int valid = vr.valid ? 1 : 0;
+    ASSERT_EQ(valid, 1);
+}
+
+TEST(test_frame_binding_only_when_asked_and_never_by_a_client)
+{
+    /* A plain execute writes no binding record: existing callers and
+     * existing chain shapes are unchanged. */
+    uint8_t obs[VIRP_MAX_MESSAGE_SIZE];
+    size_t olen = 0;
+    int before = vb_count_type("gate_frame");
+    int rc = vb_execute(VB_DEV_A, "show version", obs, sizeof(obs), &olen);
+    ASSERT_EQ(rc, 0);
+    int after = vb_count_type("gate_frame");
+    ASSERT_EQ(after, before);
+
+    /* And a client cannot write one itself. */
+    const char *body = "{\"schema\":\"gate_frame/1\",\"device\":\"" VB_DEV_A "\","
+                       "\"frame_sha256\":\"00\"}";
+    char h[65];
+    gr_sha256_hex(body, h);
+    ssize_t an = vb_append("gate-enforce:" VB_DEV_A, "gate_frame",
+                           "gateframe-forged", h, body);
+    int refused = (an == 4);
+    ASSERT_EQ(refused, 1);
+    after = vb_count_type("gate_frame");
+    ASSERT_EQ(after, before);
+}
+
+TEST(test_frame_binding_covers_refusals_too)
+{
+    /* A gate refusal returns a signed ERROR frame. There is no execution
+     * record, but the frame the caller holds is bound all the same. */
+    int n = vb_request_frames(
+        "{\"action\":\"execute\",\"device\":\"" VB_DEV_A "\","
+        "\"command\":\"reload now\",\"evidence_receipt\":true}",
+        vb_frames, vb_frame_lens, 3);
+    ASSERT_EQ(n, 2);
+    vb_receipt_t r;
+    vb_parse_receipt(vb_frames[1], vb_frame_lens[1], &r);
+    ASSERT_EQ(r.ok, 1);
+    ASSERT_EQ(r.recorded, 0);
+    ASSERT_EQ(r.obs_bound, 1);
+    char got[65];
+    ca_sha256_hex_bin(vb_frames[0], vb_frame_lens[0], got);
+    int same = (strcmp(got, r.frame_sha256) == 0);
+    ASSERT_EQ(same, 1);
+
+    /* A name that is not a device on this node gets no binding and no
+     * gate session of its own, whatever frame comes back. */
+    int sessions_before = vb_count_type("gate_frame");
+    n = vb_request_frames(
+        "{\"action\":\"execute\",\"device\":\"NOPE\","
+        "\"command\":\"show version\",\"evidence_receipt\":true}",
+        vb_frames, vb_frame_lens, 3);
+    ASSERT_EQ(n, 2);
+    vb_parse_receipt(vb_frames[1], vb_frame_lens[1], &r);
+    ASSERT_EQ(r.ok, 1);
+    ASSERT_EQ(r.obs_bound, 0);
+    int sessions_after = vb_count_type("gate_frame");
+    ASSERT_EQ(sessions_after, sessions_before);
+}
+
 TEST(test_receipt_flag_must_be_boolean)
 {
     static const char *const bad[] = { "\"true\"", "1", "null", "\"yes\"" };
@@ -1065,6 +1330,126 @@ TEST(test_receipt_flag_must_be_boolean)
         int untouched = (strcmp(before, after) == 0);
         ASSERT_EQ(untouched, 1);
     }
+}
+
+/* =========================================================================
+ * Capacity through the socket (review finding 4): request frame, parse,
+ * evaluate, commit, response frame.
+ * ========================================================================= */
+
+static int vb_count_rows(const char *type)
+{
+    sqlite3 *db = NULL;
+    int rows = -1;
+    if (sqlite3_open_v2(vb_db, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM chain_entries WHERE "
+                "artifact_type = ?", -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, type, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(st) == SQLITE_ROW) rows = sqlite3_column_int(st, 0);
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return rows;
+}
+
+/* validate_turn with n assertions about `device`. Returns the number of
+ * response bytes (4 = framed error) and, for a decision, how many
+ * per-assertion results came back. */
+static ssize_t vb_validate_many(size_t n, const char *device, int *results,
+                                int32_t *err_code)
+{
+    const char *prose = "capacity";
+    char ph[65];
+    gr_sha256_hex(prose, ph);
+    const char *fake = "deadbeef00000000deadbeef00000000"
+                       "deadbeef00000000deadbeef00000000";
+    size_t cap = 1024 + n * (strlen(device) + 128);
+    char *json = malloc(cap);
+    if (!json) return -1;
+    size_t off = (size_t)snprintf(json, cap,
+        "{\"action\":\"validate_turn\",\"session_id\":\"cap\",\"prose\":\"%s\","
+        "\"manifest\":{\"session_id\":\"cap\",\"prose_hash\":\"%s\","
+        "\"tool_call_refs\":[\"%s\"],\"assertions\":[", prose, ph, fake);
+    for (size_t i = 0; i < n; i++)
+        off += (size_t)snprintf(json + off, cap - off,
+            "%s{\"device\":\"%s\",\"claim_type\":\"state_read\","
+            "\"evidence_ref\":\"%s\"}", i ? "," : "", device, fake);
+    snprintf(json + off, cap - off, "]}}");
+
+    static uint8_t resp[VIRP_MAX_MESSAGE_SIZE];
+    ssize_t rn = vb_request(json, resp, sizeof(resp));
+    free(json);
+    *results = -1;
+    *err_code = 0;
+    if (rn == 4) { *err_code = resp_error_code(resp); return rn; }
+    if (rn < (ssize_t)(VIRP_HEADER_SIZE + 4)) return rn;
+    virp_header_t hdr;
+    if (virp_validate_message(resp, (size_t)rn, &vb_state.okey, &hdr) != VIRP_OK)
+        return -1;
+    const uint8_t *payload = resp + VIRP_HEADER_SIZE;
+    size_t blen = ((size_t)payload[2] << 8) | payload[3];
+    if (VIRP_HEADER_SIZE + 4 + blen != (size_t)rn) return -1;  /* no truncation */
+    cJSON *d = cJSON_ParseWithLength((const char *)payload + 4, blen);
+    if (!d) return -1;
+    const cJSON *arr = cJSON_GetObjectItemCaseSensitive(d, "assertions");
+    if (cJSON_IsArray(arr)) *results = cJSON_GetArraySize(arr);
+    cJSON_Delete(d);
+    return rn;
+}
+
+TEST(test_capacity_full_manifest_round_trips_over_the_socket)
+{
+    /* The largest count the parser accepts, with a device name and claim
+     * type short enough for the whole request to fit the request frame
+     * (about 127 KiB of the 128 KiB available — the frame, not the
+     * assertion count, is the binding limit). */
+    int results = 0;
+    int32_t code = 0;
+    int before = vb_count_rows("validation");
+    ssize_t rn = vb_validate_many(VALIDATOR_MAX_ASSERTIONS, VB_DEV_A,
+                                  &results, &code);
+    int answered = (rn > 4);
+    ASSERT_EQ(answered, 1);
+    ASSERT_EQ(results, VALIDATOR_MAX_ASSERTIONS);
+    int after = vb_count_rows("validation");
+    ASSERT_EQ(after, before + 1);
+
+    /* Small and mid-size turns too. */
+    static const size_t counts[] = { 1, 100 };
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        rn = vb_validate_many(counts[i], VB_DEV_A, &results, &code);
+        answered = (rn > 4);
+        ASSERT_EQ(answered, 1);
+        ASSERT_EQ(results, (int)counts[i]);
+    }
+}
+
+TEST(test_capacity_request_too_big_for_the_frame_is_refused_whole)
+{
+    /* Same count, 60-character device names: ~190 KiB, over the 128 KiB
+     * request frame. Refused before parsing — no decision, no chain row. */
+    char dev[61];
+    memset(dev, 'd', 60);
+    dev[60] = '\0';
+    int results = 0;
+    int32_t code = 0;
+    int before = vb_count_rows("validation");
+    ssize_t rn = vb_validate_many(VALIDATOR_MAX_ASSERTIONS, dev, &results, &code);
+    ASSERT_EQ((int)rn, 4);
+    ASSERT_EQ(code, VIRP_ERR_MESSAGE_TOO_LARGE);
+    int after = vb_count_rows("validation");
+    ASSERT_EQ(after, before);
+
+    /* One over the parser's limit, small enough to be framed: a single
+     * committed TOO_LARGE block with no partial per-assertion results. */
+    rn = vb_validate_many(VALIDATOR_MAX_ASSERTIONS + 1, "r", &results, &code);
+    int answered = (rn > 4);
+    ASSERT_EQ(answered, 1);
+    ASSERT_EQ(results, 0);
+    after = vb_count_rows("validation");
+    ASSERT_EQ(after, before + 1);
 }
 
 /* =========================================================================
@@ -1126,6 +1511,7 @@ int main(void)
     RUN_TEST(test_31_real_execution_passes_from_a_turn_session);
     RUN_TEST(test_31_one_turn_two_devices_each_with_own_execution_passes);
     RUN_TEST(test_31_yellow_execution_passes);
+    RUN_TEST(test_3a_empty_assertions_is_no_claims_checked_not_pass);
     printf("\n[#31 not an execution]\n");
     RUN_TEST(test_31a_self_written_unsigned_evidence_blocks);
     RUN_TEST(test_31a_self_written_evidence_in_device_session_blocks);
@@ -1146,6 +1532,13 @@ int main(void)
     RUN_TEST(test_receipt_says_not_recorded_when_nothing_executed);
     RUN_TEST(test_receipt_is_not_a_verdict_and_does_not_leak);
     RUN_TEST(test_receipt_flag_must_be_boolean);
+    printf("\n[daemon-owned observation binding]\n");
+    RUN_TEST(test_frame_binding_commits_the_exact_frame_returned);
+    RUN_TEST(test_frame_binding_only_when_asked_and_never_by_a_client);
+    RUN_TEST(test_frame_binding_covers_refusals_too);
+    printf("\n[capacity]\n");
+    RUN_TEST(test_capacity_full_manifest_round_trips_over_the_socket);
+    RUN_TEST(test_capacity_request_too_big_for_the_frame_is_refused_whole);
     printf("\n[combined]\n");
     RUN_TEST(test_combined_self_written_blocks_and_real_execution_passes);
 

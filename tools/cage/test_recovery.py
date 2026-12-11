@@ -104,6 +104,68 @@ class AuthorityTests(unittest.TestCase):
   with patch.object(recovery.pwd,'getpwnam',return_value=SimpleNamespace(pw_uid=981)),patch.object(recovery.subprocess,'check_output') as child,self.assertRaises(ValueError):recovery.RequesterSocket('/sock','virp-kreq',980)
   child.assert_not_called()
 
+class FrameBindingLedgerTests(unittest.TestCase):
+ """The consumer's INDEPENDENT check of the daemon's gate_frame binding:
+ public key only, against a database it opens read-only."""
+ def setUp(self):
+  import sqlite3,tempfile,json as j
+  from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+  from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
+  self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+  self.db=str(pathlib.Path(self.tmp.name)/'chain.db')
+  self.key=Ed25519PrivateKey.generate();self.pub=self.key.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)
+  self.raw=b'\x03'+b'frame-bytes-as-received'*9
+  c=sqlite3.connect(self.db)
+  c.execute('CREATE TABLE chain_entries(session_id,sequence,chain_entry_hash,previous_entry_hash,timestamp_ns,monotonic_ns,artifact_type,artifact_id,artifact_hash,artifact_hash_alg,artifact_schema_version,signer_node_id,signer_org_id,chain_hmac,chain_sig,chain_sig_key_id)')
+  c.execute('CREATE TABLE artifacts(artifact_id,artifact_hash,artifact_content)')
+  c.commit();c.close()
+  self.write()
+ def write(self,frame=None,body=None,sign_key=None,atype='gate_frame',session='gate-enforce:sw1@e1'):
+  import sqlite3,json as j
+  frame=self.raw if frame is None else frame
+  fd=hashlib.sha256(frame).hexdigest()
+  body=body if body is not None else j.dumps({'schema':'gate_frame/1','device':'sw1','frame_sha256':fd,'frame_len':len(frame),'wire_version':3},separators=(',',':'))
+  aid='gateframe-'+hashlib.sha256(self.raw).hexdigest()[:32]
+  e={'artifact_hash':hashlib.sha256(body.encode()).hexdigest(),'artifact_hash_alg':'sha256','artifact_id':aid,'artifact_schema_version':'1',
+     'artifact_type':atype,'monotonic_ns':5,'previous_entry_hash':'0'*64,'sequence':0,'session_id':session,'signer_node_id':260,'signer_org_id':'t','timestamp_ns':7}
+  canon=recovery.canonical(e);k=sign_key or self.key
+  e['chain_entry_hash']=recovery.digest(canon);e['chain_sig']=k.sign(b'VIRP-CHAIN-ENTRY-SIG-v1\0'+canon).hex()
+  e['chain_sig_key_id']=recovery.digest(self.pub)[:32];e['chain_hmac']='0'*64
+  c=sqlite3.connect(self.db);c.execute('DELETE FROM chain_entries');c.execute('DELETE FROM artifacts')
+  cols=','.join(e);c.execute('INSERT INTO chain_entries(%s) VALUES(%s)'%(cols,','.join('?'*len(e))),list(e.values()))
+  c.execute('INSERT INTO artifacts VALUES(?,?,?)',(aid,e['artifact_hash'],body));c.commit();c.close()
+  self.entry=e
+ def ledger(self,valid=True):
+  class T:
+   def management(_,q):
+    assert q['action']=='chain_verify'
+    return {'valid':valid,'entries_checked':1,'executions_open':0}
+  return recovery.Ledger(self.db,T(),self.pub)
+ def test_bound_frame_verifies_whatever_local_labels_say(self):
+  out=self.ledger().verify(self.raw,'any-local-session','any-local-id')
+  self.assertEqual(out['chain_entry_hash'],self.entry['chain_entry_hash']);self.assertEqual(out['session_id'],'gate-enforce:sw1@e1')
+ def test_other_bytes_are_not_the_bound_frame(self):
+  with self.assertRaisesRegex(ValueError,'not_unique_in_chain'):self.ledger().verify(self.raw+b'x','s','i')
+ def test_body_naming_a_different_frame_refused(self):
+  self.write(frame=self.raw+b'tampered')
+  with self.assertRaisesRegex(ValueError,'recovery_artifact_mismatch'):self.ledger().verify(self.raw,'s','i')
+ def test_edited_body_refused(self):
+  import sqlite3
+  c=sqlite3.connect(self.db);c.execute("UPDATE artifacts SET artifact_content=replace(artifact_content,'sw1','sw2')");c.commit();c.close()
+  with self.assertRaisesRegex(ValueError,'recovery_artifact_mismatch'):self.ledger().verify(self.raw,'s','i')
+ def test_wrong_signer_refused(self):
+  from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+  self.write(sign_key=Ed25519PrivateKey.generate())
+  with self.assertRaisesRegex(ValueError,'signature_invalid'):self.ledger().verify(self.raw,'s','i')
+ def test_client_minted_lookalike_refused(self):
+  # The same body under a type a client can append is not the daemon's binding.
+  self.write(atype='evidence_item')
+  with self.assertRaisesRegex(ValueError,'not_unique_in_chain'):self.ledger().verify(self.raw,'s','i')
+  self.write(session='turn-of-my-own')
+  with self.assertRaisesRegex(ValueError,'type_mismatch'):self.ledger().verify(self.raw,'s','i')
+ def test_broken_chain_refused(self):
+  with self.assertRaisesRegex(ValueError,'recovery_chain_invalid'):self.ledger(valid=False).verify(self.raw,'s','i')
+
 class StateFormattingTests(unittest.TestCase):
  def test_ios_trailing_space_is_not_state_drift(self):
   p={'interface':'Ethernet0/1','expected_admin_down':True,'expected_description':''}

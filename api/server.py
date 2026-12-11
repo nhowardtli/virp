@@ -505,6 +505,22 @@ def parse_virp_message(msg: bytes) -> dict:
             f"Message too short: {len(msg)} bytes (min {VIRP_HEADER_SIZE})"
         )
 
+    # WIRE VERSION — checked before a single header field is interpreted.
+    # This API implements the LEGACY v1 profile only: the 56-byte header
+    # authenticated by a symmetric HMAC. A v2 (session-bound) or v3
+    # (Ed25519, 88-byte header, command/session/device binding) frame has
+    # a different layout; reading it through the v1 header would report
+    # another message's bytes as this one's type, length and node. It is
+    # refused by name instead. This is not a downgrade path: a v3 frame is
+    # never "verified" here, and v1 HMAC verification is not equivalent to
+    # v3 public-key verification (docs/SUPPORTED-PROFILE.md).
+    if msg[0] != 1:
+        return _parse_error(
+            f"unsupported wire version {msg[0]}: this API implements the "
+            f"legacy v1 (HMAC) profile only; verify v2/v3 frames with a "
+            f"consumer of that profile"
+        )
+
     # Parse 56-byte header
     (version, msg_type, length, node_id,
      channel, tier, reserved,

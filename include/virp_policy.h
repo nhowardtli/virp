@@ -10,6 +10,15 @@ typedef struct {
     unsigned effect; /* 0 read, 1 change, 2 disruptive */
     unsigned vlan;
     virp_trust_tier_t ceiling;
+    /* Gate tier of the operation: GREEN for a read, YELLOW for a change
+     * or a SENSITIVE read (device configuration), RED for a disruptive
+     * operation. The gate compares it with `ceiling`. */
+    virp_trust_tier_t tier;
+    /* True for a restoration (e.g. port.access.undo). Never granted by a
+     * rule of its own: authority is derived from the forward grant and
+     * bound, at reservation, to an outstanding forward change in the
+     * journal. */
+    bool restoration;
     uid_t uid;
     uint64_t device_id;
 } virp_policy_action_t;
@@ -24,6 +33,9 @@ virp_policy_t *virp_policy_load(const char *path, const char *journal_path);
 int virp_policy_secure_file(const char *path);
 int virp_policy_secure_runtime_file(const char *path);
 void virp_policy_close(virp_policy_t *policy);
+/* Restart recovery: abandoned 'pending' reservations become UNKNOWN. Done
+ * by load(); an embedder restarting on an existing journal must call it. */
+int virp_policy_adopt_abandoned(virp_policy_t *policy);
 /* Explicit non-agent collector role; cannot overlap an execution principal. */
 bool virp_policy_can_append(virp_policy_t *, uid_t, const char *artifact_type);
 int virp_policy_check(virp_policy_t *, uid_t, const virp_device_t *,

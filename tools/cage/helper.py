@@ -1,4 +1,17 @@
-"""Public-key-only execute-v3 consumer. No device, HMAC or signing secrets."""
+"""Public-key-only execute-v3 consumer. No device, HMAC or signing secrets.
+
+EVIDENCE CONTRACT (owner-policy profile). This helper does not write to the
+chain. Under an owner policy an agent identity may not chain_append, and a
+consumer that mints its own "observation" entries would be writing its own
+evidence. Instead every execute asks the daemon for an execution receipt
+("evidence_receipt": true): the daemon binds the exact frame it returns in
+a daemon-reserved `gate_frame` record and says so in a second, public-key
+signed frame. The helper keeps the frame bytes and verifies, with the
+public key alone, that the receipt is bound to the same session, device and
+command and commits to exactly the bytes received. Requires a daemon that
+implements the receipt; an older daemon returns one frame and the attempt
+is left unresolved for reconciliation rather than reported as complete.
+"""
 import base64
 import hashlib
 import json
@@ -11,8 +24,10 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 
-def decode(raw, *, public_key, session_id, node_id, device_id, command,
-           after_sequence, now_ns=None):
+def _verified_v3(raw, *, public_key, session_id, node_id, device_id, command,
+                 after_sequence, now_ns=None):
+    """Authenticate one v3 frame and its bindings. Returns (tier, seq, sid,
+    payload). Says nothing about what the payload means."""
     if len(raw) > 65536:
         raise ValueError('oversized_v3_frame')
     if len(raw) < 196:
@@ -35,7 +50,15 @@ def decode(raw, *, public_key, session_id, node_id, device_id, command,
     now_ns = time.time_ns() if now_ns is None else now_ns
     if abs(now_ns - timestamp) > 120_000_000_000:
         raise ValueError('stale_observation')
-    payload = raw[88:88+size]
+    return tier, seq, sid, raw[88:88+size]
+
+
+def decode(raw, *, public_key, session_id, node_id, device_id, command,
+           after_sequence, now_ns=None):
+    tier, seq, sid, payload = _verified_v3(
+        raw, public_key=public_key, session_id=session_id, node_id=node_id,
+        device_id=device_id, command=command, after_sequence=after_sequence,
+        now_ns=now_ns)
     if len(payload) < 12 or payload[:8] != b'VIRP-XO1':
         raise ValueError('untyped_execute')
     subtype, scope, length = struct.unpack('!BBH', payload[8:12])
@@ -65,22 +88,65 @@ def durable_write(path, data):
         os.close(fd)
 
 
-def store(raw, path, chain_session, artifact_id, append):
-    # Preserve original bytes even if the subsequent chain append fails.
-    durable_write(path, raw)
-    encoded = 'base64:' + base64.b64encode(raw).decode('ascii')
-    if len(raw) > 65536:
-        raise ValueError('observation_exceeds_chain_storage_limit')
-    result = append(dict(action='chain_append', session_id=chain_session,
-                        artifact_type='observation', artifact_id=artifact_id,
-                        artifact_hash=hashlib.sha256(raw).hexdigest(),
-                        artifact_content=encoded))
-    if (not isinstance(result, dict) or result.get('error')
-            or result.get('session_id') != chain_session
-            or not re.fullmatch('[0-9a-f]{64}', str(result.get('chain_entry_hash', '')))
-            or type(result.get('sequence')) is not int or result['sequence'] < 0):
-        raise ValueError('chain_append_failed')
-    return result
+_HEX64 = re.compile('[0-9a-f]{64}')
+
+
+def decode_receipt(raw, *, public_key, session_id, node_id, device_id, command,
+                   after_sequence, now_ns=None):
+    """Authenticate an execution receipt (v3 frame, payload tag VIRP-XR1).
+
+    The receipt is bound, by the same signature scheme and header as the
+    observation, to the same session, node, device and command, and must
+    follow the observation in the session's sequence.
+    """
+    _tier, seq, _sid, payload = _verified_v3(
+        raw, public_key=public_key, session_id=session_id, node_id=node_id,
+        device_id=device_id, command=command, after_sequence=after_sequence,
+        now_ns=now_ns)
+    if len(payload) < 9 or payload[:8] != b'VIRP-XR1':
+        raise ValueError('not_an_execution_receipt')
+    try:
+        doc = json.loads(payload[8:].decode('utf-8', errors='strict'))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise ValueError('invalid_receipt_encoding') from e
+    if (not isinstance(doc, dict) or type(doc.get('recorded')) is not bool
+            or not isinstance(doc.get('observation'), dict)):
+        raise ValueError('invalid_receipt_shape')
+    doc['receipt_sequence'] = seq
+    return doc
+
+
+def _entry(d, artifact_type):
+    """A well-formed chain entry reference of the expected daemon type."""
+    if (d.get('artifact_type') != artifact_type
+            or not isinstance(d.get('session_id'), str)
+            or not d['session_id'].startswith('gate-enforce:')
+            or type(d.get('sequence')) is not int or d['sequence'] < 0
+            or not _HEX64.fullmatch(str(d.get('artifact_hash', '')))
+            or not _HEX64.fullmatch(str(d.get('chain_entry_hash', '')))):
+        raise ValueError('invalid_receipt_entry')
+    return {k: d[k] for k in ('session_id', 'sequence', 'artifact_type',
+                              'artifact_hash', 'chain_entry_hash')}
+
+
+def bind_receipt(raw, receipt):
+    """Check an authenticated receipt commits to EXACTLY these frame bytes.
+
+    Returns the daemon's gate_frame entry reference (and, when the request
+    recorded an execution, its gate_execution reference). Raises if the
+    daemon did not bind the frame, bound a different one, or the receipt
+    is malformed: none of those is a completed, evidenced exchange.
+    """
+    obs = receipt['observation']
+    if obs.get('bound') is not True:
+        raise ValueError('observation_not_bound_by_daemon')
+    if (obs.get('frame_sha256') != hashlib.sha256(raw).hexdigest()
+            or obs.get('frame_len') != len(raw)):
+        raise ValueError('receipt_binds_different_frame')
+    entry = _entry(obs, 'gate_frame')
+    entry['frame_sha256'] = obs['frame_sha256']
+    execution = _entry(receipt, 'gate_execution') if receipt['recorded'] else None
+    return entry, execution
 
 
 class Socket:
@@ -88,7 +154,14 @@ class Socket:
     def __init__(self, path):
         self.path = path
 
-    def raw(self, request):
+    def frames(self, request, count):
+        """One request, exactly `count` framed replies on one connection.
+
+        A 4-byte FIRST frame is a daemon error and raises. A 4-byte later
+        frame is returned as-is for the caller to interpret: the first
+        frame may already be a signed observation of an operation that
+        ran, and must not be discarded because a later frame failed.
+        """
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(45)
             s.connect(self.path)
@@ -102,13 +175,19 @@ class Socket:
                         raise ValueError('short_socket_reply')
                     chunks += part
                 return chunks
-            size = struct.unpack('!I', read(4))[0]
-            if not 0 < size <= 65536:
-                raise ValueError('socket_reply_limit')
-            raw = read(size)
-            if len(raw) == 4:
-                raise ValueError('daemon_error:' + str(struct.unpack('!i', raw)[0]))
-            return raw
+            out = []
+            for i in range(count):
+                size = struct.unpack('!I', read(4))[0]
+                if not 0 < size <= 65536:
+                    raise ValueError('socket_reply_limit')
+                raw = read(size)
+                if i == 0 and len(raw) == 4:
+                    raise ValueError('daemon_error:' + str(struct.unpack('!i', raw)[0]))
+                out.append(raw)
+            return out
+
+    def raw(self, request):
+        return self.frames(request, 1)[0]
 
     def management(self, request):
         raw = self.raw(request)
@@ -143,6 +222,12 @@ def execute_observed(transport, request, *, public_key, node_id, device_id,
                      path, chain_session, artifact_id, recovery_dir=None):
     """One durable attempt, fresh binding and exact observation; never retry.
 
+    Evidence is persisted by the DAEMON and proven by its receipt (see the
+    module docstring). A missing, unauthentic or mismatched receipt raises
+    AFTER the frame has been saved locally, and leaves the attempt
+    pending: an operation that may have run is never reported complete
+    without bound evidence, and is never re-sent to find out.
+
     Caller holds its lease lock and pins policy/target/binary. A reused path
     is refused BEFORE dispatch, including after a crash. With recovery_dir,
     any unresolved attempt blocks the entire scope until trusted reconciliation.
@@ -175,17 +260,40 @@ def execute_observed(transport, request, *, public_key, node_id, device_id,
     try:
         sid = bind(transport, 'cage-v3-helper')
         bound = True
-        raw = transport.raw(dict(request, obs_version=3))
+        frames = transport.frames(
+            dict(request, obs_version=3, evidence_receipt=True), 2)
+        if not frames:
+            raise ValueError('no_execute_reply')
+        raw = frames[0]
         try:
             result = decode(raw, public_key=public_key, session_id=sid,
                             node_id=node_id, device_id=device_id,
                             command=request['command'], after_sequence=-1)
         except Exception:
-            # Forensics only: never chain or label this frame verified.
+            # Forensics only: never label this frame verified or bound.
             durable_write(Path(str(path)+'.unverified.frame'), raw)
             raise
-        result['chain_entry'] = store(raw, path, chain_session, artifact_id,
-                                      transport.management)
+        # Preserve the exact authenticated bytes BEFORE the receipt is
+        # examined: whatever happens next, the observation of an operation
+        # that may have run is on disk.
+        durable_write(path, raw)
+        if len(frames) != 2:
+            raise ValueError('execution_receipt_missing')
+        if len(frames[1]) == 4:
+            raise ValueError('daemon_error_receipt:' +
+                             str(struct.unpack('!i', frames[1])[0]))
+        receipt = decode_receipt(frames[1], public_key=public_key,
+                                 session_id=sid, node_id=node_id,
+                                 device_id=device_id,
+                                 command=request['command'],
+                                 after_sequence=result['sequence'])
+        durable_write(Path(str(path)+'.receipt.frame'), frames[1])
+        entry, execution = bind_receipt(raw, receipt)
+        # The daemon's own record of this frame. chain_session/artifact_id
+        # are this helper's local attempt labels only; the chain session
+        # and id are the daemon's.
+        result['chain_entry'] = entry
+        result['execution_entry'] = execution
     except BaseException as e:
         error = e
         raise

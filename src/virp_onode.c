@@ -1193,11 +1193,142 @@ static _Thread_local struct {
     int64_t sequence;
     char    artifact_hash[65];
     char    chain_entry_hash[65];
+
+    /* OBSERVATION BINDING (owner-policy contract, review finding 1).
+     * want_binding is set by a caller that asked for a receipt; the
+     * frame_* fields describe the gate_frame record the daemon wrote for
+     * the exact frame it is about to return. */
+    bool    want_binding;
+    /* Set when this request reached the driver: the device may have
+     * acted. Decides how a binding failure is treated. */
+    bool    dispatched;
+    bool    frame_bound;
+    char    frame_sha256[65];
+    size_t  frame_len;
+    char    frame_session_id[64];
+    int64_t frame_sequence;
+    char    frame_artifact_hash[65];
+    char    frame_entry_hash[65];
+    /* What the returned frame was signed over, for a v3 receipt that
+     * must carry the same command/device binding. */
+    char    command[1024];
+    int     dev_idx;
 } exec_receipt;
 
 static void exec_receipt_clear(void)
 {
     memset(&exec_receipt, 0, sizeof(exec_receipt));
+    exec_receipt.dev_idx = -1;
+}
+
+/*
+ * DAEMON-OWNED OBSERVATION BINDING.
+ *
+ * Under an owner policy an agent identity may not chain_append at all
+ * (BLACK-10), so a consumer can no longer persist the observation it
+ * received — and it never should have been the one to: a client that
+ * mints its own "observation" entries is writing its own evidence. The
+ * daemon binds the frame instead, at the one point where it holds the
+ * exact bytes it is about to send: a `gate_frame` record, in the device's
+ * own gate session, committing to SHA-256 of the frame and naming the
+ * gate_execution record the frame reports on.
+ *
+ * It commits to the frame's DIGEST, not its bytes, for the reason the
+ * execution record does (see REDACTION above): the frame carries device
+ * output, the chain is tamper-evident and therefore not scrubbable, and a
+ * ledger that stores output is a secret store. The consumer keeps the
+ * frame it was sent; the chain proves which frame that was.
+ *
+ * The type is daemon-reserved: no socket client can mint one. The append
+ * happens BEFORE the frame is returned, so a frame the caller holds is
+ * always one the chain has bound, and a binding that cannot be written
+ * means the frame is not returned as a success (see the caller).
+ */
+static virp_error_t gate_emit_frame_binding(onode_state_t *state,
+                                            const char *device_name,
+                                            uid_t client_uid,
+                                            const uint8_t *frame,
+                                            size_t frame_len)
+{
+    if (!state->chain_enabled)
+        return VIRP_ERR_EVIDENCE_UNAVAILABLE;
+
+#ifdef VIRP_FAULT_INJECT
+    pthread_mutex_lock(&state->state_mutex);
+    bool fail_once = state->evidence_fail_binding_once;
+    state->evidence_fail_binding_once = false;
+    pthread_mutex_unlock(&state->state_mutex);
+    if (fail_once) {
+        fprintf(stderr, "[GATE] FI frame-binding fault injected for "
+                "device=%s\n", device_name);
+        return VIRP_ERR_CHAIN_DB;
+    }
+#endif
+
+    char frame_digest[65];
+    gate_sha256_hex(frame, frame_len, frame_digest);
+
+    char session_id[96];
+    virp_chain_native_session_name(VIRP_NATIVE_SESSION_GATE_ENFORCE,
+                                   device_name, session_id,
+                                   sizeof(session_id));
+
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return VIRP_ERR_EVIDENCE_UNAVAILABLE;
+    cJSON_AddStringToObject(o, "schema", "gate_frame/1");
+    cJSON_AddStringToObject(o, "device", device_name);
+    cJSON_AddStringToObject(o, "frame_sha256", frame_digest);
+    cJSON_AddNumberToObject(o, "frame_len", (double)frame_len);
+    cJSON_AddNumberToObject(o, "wire_version", (double)frame[0]);
+    if (client_uid == (uid_t)-1)
+        cJSON_AddNullToObject(o, "uid");
+    else
+        cJSON_AddNumberToObject(o, "uid", (double)client_uid);
+    /* The execution this frame reports on, when one was recorded. A
+     * refusal has none: its frame is bound all the same, so a refusal the
+     * caller holds is as attributable as an execution. */
+    if (exec_receipt.valid) {
+        cJSON_AddStringToObject(o, "execution_entry_hash",
+                                exec_receipt.chain_entry_hash);
+        cJSON_AddStringToObject(o, "execution_artifact_hash",
+                                exec_receipt.artifact_hash);
+    } else {
+        cJSON_AddNullToObject(o, "execution_entry_hash");
+        cJSON_AddNullToObject(o, "execution_artifact_hash");
+    }
+    char *body = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    if (!body) return VIRP_ERR_EVIDENCE_UNAVAILABLE;
+
+    char artifact_hash[65];
+    gate_sha256_hex(body, strlen(body), artifact_hash);
+    char artifact_id[64];
+    snprintf(artifact_id, sizeof(artifact_id), "gateframe-%.32s", frame_digest);
+
+    virp_chain_entry_t ce;
+    virp_error_t cerr = virp_chain_append_with_artifact(&state->chain,
+                            session_id, "gate_frame", artifact_id,
+                            artifact_hash, body, &ce);
+    free(body);
+    if (cerr != VIRP_OK) {
+        fprintf(stderr, "[GATE] frame binding append failed: %s\n",
+                virp_error_str(cerr));
+        return cerr;
+    }
+    exec_receipt.frame_bound = true;
+    exec_receipt.frame_len = frame_len;
+    exec_receipt.frame_sequence = ce.sequence;
+    snprintf(exec_receipt.frame_sha256, sizeof(exec_receipt.frame_sha256),
+             "%s", frame_digest);
+    snprintf(exec_receipt.frame_session_id,
+             sizeof(exec_receipt.frame_session_id), "%s", ce.session_id);
+    snprintf(exec_receipt.frame_artifact_hash,
+             sizeof(exec_receipt.frame_artifact_hash), "%s", ce.artifact_hash);
+    snprintf(exec_receipt.frame_entry_hash,
+             sizeof(exec_receipt.frame_entry_hash), "%s", ce.chain_entry_hash);
+    fprintf(stderr, "[GATE] frame bound: session=%s seq=%lld frame_sha256=%.16s\n",
+            ce.session_id, (long long)ce.sequence, frame_digest);
+    return VIRP_OK;
 }
 
 static virp_error_t gate_emit_execution(onode_state_t *state,
@@ -2500,6 +2631,7 @@ static virp_error_t policy_driver_execute(const virp_driver_t *drv,
     virp_conn_t *conn, const char *command, virp_exec_result_t *result)
 {
     policy_call.known = false;
+    exec_receipt.dispatched = true;
     if (policy_call.policy) virp_policy_dispatch_enter(&policy_call.action);
     virp_error_t err = drv->execute(conn, command, result);
     virp_policy_dispatch_leave();
@@ -2539,6 +2671,40 @@ virp_error_t onode_execute_obs_ex(onode_state_t *state,
     }
     virp_error_t err = onode_execute_policy_impl(state, device_name, command,
         obs_version, proposal_id, client_uid, out_buf, out_buf_len, out_len);
+    /* Bind the exact frame about to be returned — BEFORE the policy
+     * journal is settled and before anything is sent.
+     *
+     * If the binding cannot be written and the request REACHED THE
+     * DEVICE, the frame is withheld: the caller gets an error, never an
+     * observation the chain has not bound, and the daemon latches
+     * evidence-degraded so the journal entry below settles UNKNOWN
+     * (mutations then wait for owner reconciliation) instead of done.
+     * The device is not contacted again.
+     *
+     * If the request never reached the device (a refusal), nothing
+     * uncertain happened: the refusal frame is returned as it is, simply
+     * unbound, and its receipt says so. Latching the daemon degraded for
+     * a refusal would claim a device action that never took place. */
+    if (exec_receipt.want_binding && state->chain_enabled &&
+        err == VIRP_OK && *out_len > 0) {
+        snprintf(exec_receipt.command, sizeof(exec_receipt.command), "%s",
+                 command);
+        exec_receipt.dev_idx = find_device(state, device_name);
+        /* Only for a device this node actually has. device_name is the
+         * caller's text; binding a frame under a name that is not a
+         * device would let a client create gate sessions at will. Such a
+         * request's error frame is simply not bound, and its receipt
+         * says so. */
+        virp_error_t berr = exec_receipt.dev_idx < 0 ? VIRP_OK :
+            gate_emit_frame_binding(state, device_name,
+                                    client_uid, out_buf, *out_len);
+        if (berr != VIRP_OK && exec_receipt.dispatched) {
+            onode_mark_evidence_degraded(state, device_name,
+                                         "observation frame binding");
+            *out_len = 0;
+            err = VIRP_ERR_EVIDENCE_UNAVAILABLE;
+        }
+    }
     if (policy_call.ticket > 0) {
         pthread_mutex_lock(&state->state_mutex);
         bool degraded = state->evidence_degraded;
@@ -2741,9 +2907,11 @@ static virp_error_t onode_execute_legacy(onode_state_t *state,
                                       (uint16_t)strlen(err_msg),
                                       &state->okey);
     }
+    /* Under an owner policy the tier is the catalog's, not the driver's:
+     * GREEN read, YELLOW change or sensitive (configuration) read, RED
+     * disruptive. See virp_policy_classify. */
     virp_trust_tier_t gate_tier = policy_call.policy
-        ? (policy_call.action.effect == 0 ? VIRP_TIER_GREEN :
-           policy_call.action.effect == 1 ? VIRP_TIER_YELLOW : VIRP_TIER_RED)
+        ? policy_call.action.tier
         : gate_classify(drv, command);
 
     /* Approval-apply state: set when a valid, consumed approval admits a
@@ -4683,40 +4851,143 @@ bool onode_uid_request_refused(const onode_state_t *state,
 }
 
 /*
- * Second frame of an execute response that asked for a receipt. Always
- * sent when asked, so the client's framing never depends on the outcome:
- * {"recorded":true, ...} names the gate_execution record this request
- * wrote; {"recorded":false} says it wrote none (refused, failed before
- * dispatch, an approved apply — whose closer is an outcome record — or a
- * node running without a chain). Signed by the O-Key like every other
- * daemon statement; a client must not act on an unsigned one.
+ * EXECUTION RECEIPT — the second frame of an execute response that asked
+ * for one (`"evidence_receipt": true`). Always produced when asked, so the
+ * client's framing never depends on the outcome.
+ *
+ *   {"recorded":true,  "artifact_type":"gate_execution", "session_id",
+ *    "sequence", "artifact_hash", "chain_entry_hash",
+ *    "observation":{"bound":true, "artifact_type":"gate_frame",
+ *                   "frame_sha256", "frame_len", "session_id",
+ *                   "sequence", "artifact_hash", "chain_entry_hash"}}
+ *
+ * `recorded` says whether this request wrote a gate_execution record
+ * (false for a refusal, a pre-dispatch failure, or an approved apply,
+ * whose closer is an outcome record). `observation.bound` says whether
+ * the FIRST frame's exact bytes are committed by a gate_frame record; a
+ * consumer checks frame_sha256 against the bytes it received.
+ *
+ * WHO CAN VERIFY IT. A v3 request (or a node in the v3 profile) gets a
+ * v3 frame: Ed25519, verifiable with the node's PUBLIC key alone, bound
+ * to the same session, device and command as the observation, with the
+ * payload tagged "VIRP-XR1". Any other request gets a v1 observation of
+ * type VIRP_OBS_EXECUTION_RECEIPT authenticated by the O-Key HMAC, which
+ * only a holder of that symmetric key can verify. The two are not
+ * equivalent and a consumer must not treat an unverified receipt of
+ * either kind as authoritative.
  */
-static void send_execution_receipt(onode_state_t *state, int client_fd)
+static int exec_receipt_json(char *json, size_t cap)
 {
-    char json[512];
+    char obs[512];
+    int on;
+    if (exec_receipt.frame_bound)
+        on = snprintf(obs, sizeof(obs),
+            "{\"bound\":true,\"artifact_type\":\"gate_frame\","
+            "\"frame_sha256\":\"%s\",\"frame_len\":%zu,"
+            "\"session_id\":\"%s\",\"sequence\":%lld,"
+            "\"artifact_hash\":\"%s\",\"chain_entry_hash\":\"%s\"}",
+            exec_receipt.frame_sha256, exec_receipt.frame_len,
+            exec_receipt.frame_session_id,
+            (long long)exec_receipt.frame_sequence,
+            exec_receipt.frame_artifact_hash, exec_receipt.frame_entry_hash);
+    else
+        on = snprintf(obs, sizeof(obs), "{\"bound\":false}");
+    if (on < 0 || (size_t)on >= sizeof(obs)) return -1;
+
     int n;
     if (exec_receipt.valid)
-        n = snprintf(json, sizeof(json),
+        n = snprintf(json, cap,
             "{\"recorded\":true,"
             "\"artifact_type\":\"gate_execution\","
             "\"session_id\":\"%s\","
             "\"sequence\":%lld,"
             "\"artifact_hash\":\"%s\","
-            "\"chain_entry_hash\":\"%s\"}",
+            "\"chain_entry_hash\":\"%s\","
+            "\"observation\":%s}",
             exec_receipt.session_id, (long long)exec_receipt.sequence,
-            exec_receipt.artifact_hash, exec_receipt.chain_entry_hash);
+            exec_receipt.artifact_hash, exec_receipt.chain_entry_hash, obs);
     else
-        n = snprintf(json, sizeof(json), "{\"recorded\":false}");
-    if (n < 0 || (size_t)n >= sizeof(json)) {
-        send_framed_error(client_fd, VIRP_ERR_BUFFER_TOO_SMALL);
-        return;
-    }
-    uint8_t buf[VIRP_HEADER_SIZE + 4 + sizeof(json)];
+        n = snprintf(json, cap, "{\"recorded\":false,\"observation\":%s}", obs);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
+}
+
+static virp_error_t exec_receipt_build(onode_state_t *state, bool v3,
+                                       uint8_t *out, size_t out_cap,
+                                       size_t *out_len)
+{
+    char json[1280];
+    int n = exec_receipt_json(json, sizeof(json));
+    if (n < 0) return VIRP_ERR_BUFFER_TOO_SMALL;
+    *out_len = 0;
+
+    if (!v3)
+        return virp_build_observation(out, out_cap, out_len,
+                   state->node_id, onode_next_seq(state),
+                   VIRP_OBS_EXECUTION_RECEIPT, VIRP_SCOPE_LOCAL,
+                   (const uint8_t *)json, (uint16_t)n, &state->okey);
+
+    /* v3: only for a frame that was itself bound, so the receipt has a
+     * command and device to carry. Anything else has no v3 form and is
+     * an error rather than an unsigned or downgraded receipt. */
+    if (!exec_receipt.frame_bound || exec_receipt.dev_idx < 0 ||
+        !state->obskey_loaded)
+        return VIRP_ERR_EVIDENCE_UNAVAILABLE;
+    uint8_t payload[8 + sizeof(json)];
+    memcpy(payload, "VIRP-XR1", 8);
+    memcpy(payload + 8, json, (size_t)n);
+    int idx = exec_receipt.dev_idx;
+    virp_error_t e;
+    onode_session_lock(state);
+    if (!state->ctx || virp_session_require_active(state->ctx) != VIRP_OK ||
+        !state->ctx->session.session_key_valid)
+        e = VIRP_ERR_SESSION_INVALID;
+    else
+        e = virp_build_observation_ed25519(state->ctx, &state->obskey,
+                state->node_id, state->devices[idx].device_id,
+                (uint8_t)VIRP_TIER_GREEN,
+                ++state->ctx->session.last_seq, exec_receipt.command,
+                onode_typed_profile(state, idx),
+                payload, 8 + (size_t)n, out, out_cap, out_len);
+    pthread_mutex_unlock(&state->session_mutex);
+    return e;
+}
+
+/*
+ * In-process form of an execute that asks for a receipt: runs the
+ * request, binds the returned frame, and builds the receipt. This is
+ * exactly what the socket handler does for `"evidence_receipt": true`.
+ * The return value is the EXECUTE's; *receipt_len is 0 if no receipt
+ * could be built (receipt_err says why).
+ */
+virp_error_t onode_execute_receipted(onode_state_t *state,
+    const char *device_name, const char *command, int obs_version,
+    const char *proposal_id, uid_t client_uid,
+    uint8_t *out_buf, size_t out_buf_len, size_t *out_len,
+    uint8_t *receipt, size_t receipt_cap, size_t *receipt_len,
+    virp_error_t *receipt_err)
+{
+    if (!state || !receipt || !receipt_len || !receipt_err)
+        return VIRP_ERR_NULL_PTR;
+    exec_receipt_clear();
+    exec_receipt.want_binding = true;
+    virp_error_t err = onode_execute_obs_ex(state, device_name, command,
+        obs_version, proposal_id, client_uid, out_buf, out_buf_len, out_len);
+    bool v3 = (obs_version == 3 || state->execute_v3);
+    *receipt_err = exec_receipt_build(state, v3, receipt, receipt_cap,
+                                      receipt_len);
+    if (*receipt_err != VIRP_OK) *receipt_len = 0;
+    exec_receipt_clear();
+    return err;
+}
+
+static void send_execution_receipt(onode_state_t *state, int client_fd,
+                                   int obs_version)
+{
+    uint8_t buf[VIRP_HEADER_SIZE + 4 + 2048];
     size_t len = 0;
-    virp_error_t e = virp_build_observation(buf, sizeof(buf), &len,
-                         state->node_id, onode_next_seq(state),
-                         VIRP_OBS_EXECUTION_RECEIPT, VIRP_SCOPE_LOCAL,
-                         (const uint8_t *)json, (uint16_t)n, &state->okey);
+    bool v3 = (obs_version == 3 || state->execute_v3);
+    virp_error_t e = exec_receipt_build(state, v3, buf, sizeof(buf), &len);
     if (e == VIRP_OK && len > 0)
         send_framed(client_fd, buf, len);
     else
@@ -4865,6 +5136,7 @@ static void handle_client(onode_state_t *state, int client_fd,
          * because ONODE_MAX_UID_ACTIONS is 8 on the deployed home-node
          * binary and its uids already sit at exactly 8. */
         exec_receipt_clear();
+        exec_receipt.want_binding = req.evidence_receipt;
         if (req.device[0] == '\0' && req.command[0] == '\0' &&
             req.proposal_id[0] != '\0') {
             err = onode_apply_obs(state, req.proposal_id, req.obs_version,
@@ -4875,13 +5147,13 @@ static void handle_client(onode_state_t *state, int client_fd,
             else
                 send_framed_error(client_fd, err);
             if (req.evidence_receipt)
-                send_execution_receipt(state, client_fd);
+                send_execution_receipt(state, client_fd, req.obs_version);
             break;
         }
         if (req.device[0] == '\0' || req.command[0] == '\0') {
             send_framed_error(client_fd, VIRP_ERR_NULL_PTR);
             if (req.evidence_receipt)
-                send_execution_receipt(state, client_fd);
+                send_execution_receipt(state, client_fd, req.obs_version);
             break;
         }
         err = onode_execute_obs_ex(state, req.device, req.command,
@@ -4897,7 +5169,7 @@ static void handle_client(onode_state_t *state, int client_fd,
         /* Opt-in second frame; a request that did not ask gets exactly
          * the single frame it always has. */
         if (req.evidence_receipt)
-            send_execution_receipt(state, client_fd);
+            send_execution_receipt(state, client_fd, req.obs_version);
         break;
 
     case ONODE_ACTION_HEALTH:
@@ -5838,17 +6110,34 @@ static void handle_client(onode_state_t *state, int client_fd,
          * have failed — which is exactly the full-topology case the
          * raised cap exists to allow.
          */
-        #define VALIDATE_JSON_ENVELOPE 512
-        #define VALIDATE_JSON_PER_ASSERTION 64
-        char json_buf[VALIDATE_JSON_ENVELOPE +
-                      VALIDATOR_MAX_ASSERTIONS * VALIDATE_JSON_PER_ASSERTION];
+        /* The bound is defined beside the other capacity limits in
+         * virp_validator.h. It must fit ONE v1 observation payload, whose
+         * length field is 16 bits: checked here at compile time so that
+         * raising VALIDATOR_MAX_ASSERTIONS cannot silently produce a
+         * response whose length wraps. */
+        _Static_assert(VALIDATOR_RESPONSE_BOUND <= VIRP_OBS_V1_MAX_DATA,
+                       "validate_turn response must fit one observation");
+        _Static_assert(VIRP_HEADER_SIZE + 4 + VALIDATOR_RESPONSE_BOUND
+                       <= VIRP_MAX_MESSAGE_SIZE,
+                       "validate_turn response must fit the reply buffer");
+        char json_buf[VALIDATOR_RESPONSE_BOUND];
         int joff = snprintf(json_buf, sizeof(json_buf),
-            "{\"decision\":\"%s\","
+            "{\"verdict_version\":%d,"
+            "\"verdict\":\"%s\","
+            "\"guarantee\":\"evidence_binding_only\","
+            "\"prose_verified\":false,"
+            "\"claims_checked\":%zu,"
+            "\"claims_bound\":%zu,"
+            "\"decision\":\"%s\","
             "\"turn_violation\":%d,"
             "\"chain_sequence\":%lld,"
             "\"chain_entry_hash\":\"%s\","
             "\"artifact_hash\":\"%s\","
             "\"assertions\":[",
+            VALIDATOR_VERDICT_VERSION,
+            validator_verdict_str(vr.verdict),
+            vr.per_assertion_count,
+            vr.claims_bound,
             validator_decision_str(vr.decision),
             (int)vr.turn_violation,
             (long long)vr.chain_sequence,
@@ -5877,6 +6166,10 @@ static void handle_client(onode_state_t *state, int client_fd,
             joff += tw;
         }
 
+        if (joff < 0 || (size_t)joff > VIRP_OBS_V1_MAX_DATA) {
+            send_framed_error(client_fd, VIRP_ERR_MESSAGE_TOO_LARGE);
+            goto validate_turn_done;
+        }
         err = virp_build_observation(resp_buf, sizeof(resp_buf), &resp_len,
                                       state->node_id, onode_next_seq(state),
                                       VIRP_OBS_VALIDATION_DECISION, VIRP_SCOPE_LOCAL,
@@ -6479,6 +6772,7 @@ virp_error_t onode_init(onode_state_t *state,
     state->evidence_degraded = false;
 #ifdef VIRP_FAULT_INJECT
     state->evidence_fail_closer_once = false;
+    state->evidence_fail_binding_once = false;
     state->evidence_ttl_now_override_ns = 0;
 #endif
     state->uptime_start = (uint32_t)time(NULL);

@@ -133,8 +133,25 @@ const char *validator_violation_str(validator_violation_code_t v)
         case VALIDATOR_VIOLATION_EVIDENCE_BAD_SIGNATURE:   return "evidence_bad_signature";
         case VALIDATOR_VIOLATION_EVIDENCE_STALE:           return "evidence_stale";
         case VALIDATOR_VIOLATION_EVIDENCE_TIER:            return "evidence_tier";
+        case VALIDATOR_VIOLATION_EVIDENCE_KIND_MISMATCH:   return "evidence_kind_mismatch";
+        case VALIDATOR_VIOLATION_EVIDENCE_COMMAND_FAILED:  return "evidence_command_failed";
+        case VALIDATOR_VIOLATION_NO_CLAIMS_CHECKED:        return "no_claims_checked";
+        case VALIDATOR_VIOLATION_VERIFIER_ERROR:           return "verifier_error";
     }
     return "unknown";
+}
+
+const char *validator_verdict_str(validator_verdict_t v)
+{
+    switch (v) {
+        case VALIDATOR_VERDICT_INVALID_TURN:       return "invalid_turn";
+        case VALIDATOR_VERDICT_NO_CLAIMS_CHECKED:  return "no_claims_checked";
+        case VALIDATOR_VERDICT_EVIDENCE_BOUND:     return "evidence_bound";
+        case VALIDATOR_VERDICT_UNEVIDENCED_CLAIMS: return "unevidenced_claims";
+        case VALIDATOR_VERDICT_UNSUPPORTED_CLAIMS: return "unsupported_claims";
+        case VALIDATOR_VERDICT_VERIFIER_FAILED:    return "verifier_failed";
+    }
+    return "invalid_turn";
 }
 
 const char *validator_claim_type_str(validator_claim_type_t t)
@@ -373,6 +390,22 @@ check_execution_body(const char *body, const validator_assertion_t *a)
                (strcmp(tier->valuestring, "GREEN") != 0 &&
                 strcmp(tier->valuestring, "YELLOW") != 0)) {
         v = VALIDATOR_VIOLATION_EVIDENCE_TIER;
+    } else if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(o, "success"))) {
+        /* RESULT. The command reached the device and the device (or the
+         * driver's reading of it) reported failure. That is evidence
+         * AGAINST the claim, not an absence of evidence. */
+        v = VALIDATOR_VIOLATION_EVIDENCE_COMMAND_FAILED;
+    } else {
+        /* KIND. The gate classifies read-only commands GREEN and
+         * state-changing ones YELLOW; that classification is in the
+         * authenticated record. A read shows state and proves no change
+         * was made; a change shows something was sent and is not a
+         * reading of the result. Each claim type is supported only by
+         * the kind of operation that can establish it. */
+        bool is_read = strcmp(tier->valuestring, "GREEN") == 0;
+        bool wants_read = (a->claim_type == VALIDATOR_CLAIM_STATE_READ);
+        if (is_read != wants_read)
+            v = VALIDATOR_VIOLATION_EVIDENCE_KIND_MISMATCH;
     }
     cJSON_Delete(o);
     return v;
@@ -402,7 +435,9 @@ resolve_evidence(virp_chain_state_t *chain, const validator_manifest_t *m,
                                     VALIDATOR_EVIDENCE_TYPE, sessions, 2,
                                     refs, VALIDATOR_MAX_COMMITMENTS,
                                     &n, &truncated) != VIRP_OK)
-        return VALIDATOR_VIOLATION_EVIDENCE_NOT_IN_CHAIN;
+        /* The lookup itself failed. That is the validator being unable
+         * to check, not the evidence being absent. */
+        return VALIDATOR_VIOLATION_VERIFIER_ERROR;
     if (n == 0)
         return VALIDATOR_VIOLATION_EVIDENCE_NOT_IN_CHAIN;
 
@@ -424,9 +459,12 @@ resolve_evidence(virp_chain_state_t *chain, const validator_manifest_t *m,
     virp_chain_entry_t entry;
     char *body = NULL;
     virp_chain_entry_auth_t auth = VIRP_CHAIN_ENTRY_MISSING;
-    if (virp_chain_authenticate_entry(chain, hit->session_id, hit->sequence,
-                                      &entry, &body, &auth) != VIRP_OK)
-        return VALIDATOR_VIOLATION_EVIDENCE_BAD_SIGNATURE;
+    virp_error_t aerr = virp_chain_authenticate_entry(chain, hit->session_id,
+                                hit->sequence, &entry, &body, &auth);
+    if (aerr == VIRP_ERR_KEY_NOT_LOADED)
+        return VALIDATOR_VIOLATION_EVIDENCE_BAD_SIGNATURE;  /* cannot authenticate */
+    if (aerr != VIRP_OK)
+        return VALIDATOR_VIOLATION_VERIFIER_ERROR;
     if (auth == VIRP_CHAIN_ENTRY_BODY_ABSENT)
         return VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTION;
     if (auth != VIRP_CHAIN_ENTRY_AUTHENTIC || body == NULL) {
@@ -543,6 +581,36 @@ virp_error_t validator_evaluate_at(virp_chain_state_t *chain,
         roll = decision_max(roll, result->per_assertion[i].decision);
     }
 
+    /* VERDICT (semantics v2): what was established, separately from what
+     * to do about it. Strongest finding first. */
+    bool any_block = false, any_warn = false, any_verifier = false;
+    result->claims_bound = 0;
+    for (size_t i = 0; i < result->per_assertion_count; i++) {
+        const validator_assertion_result_t *ar = &result->per_assertion[i];
+        if (ar->violation == VALIDATOR_VIOLATION_VERIFIER_ERROR) any_verifier = true;
+        if (ar->decision == VALIDATOR_DECISION_BLOCK) any_block = true;
+        else if (ar->decision == VALIDATOR_DECISION_WARN) any_warn = true;
+        else result->claims_bound++;
+    }
+    if (result->turn_violation != VALIDATOR_VIOLATION_NONE) {
+        result->verdict = VALIDATOR_VERDICT_INVALID_TURN;
+    } else if (any_verifier) {
+        result->verdict = VALIDATOR_VERDICT_VERIFIER_FAILED;
+    } else if (any_block) {
+        result->verdict = VALIDATOR_VERDICT_UNSUPPORTED_CLAIMS;
+    } else if (any_warn) {
+        result->verdict = VALIDATOR_VERDICT_UNEVIDENCED_CLAIMS;
+    } else if (result->per_assertion_count == 0) {
+        /* Nothing was asserted, so nothing was checked. Before v2 this
+         * rolled up to PASS, which read as a verified turn. It is a WARN
+         * with its own turn code: deliverable, and labelled unchecked. */
+        result->verdict = VALIDATOR_VERDICT_NO_CLAIMS_CHECKED;
+        result->turn_violation = VALIDATOR_VIOLATION_NO_CLAIMS_CHECKED;
+        roll = decision_max(roll, VALIDATOR_DECISION_WARN);
+    } else {
+        result->verdict = VALIDATOR_VERDICT_EVIDENCE_BOUND;
+    }
+
     result->decision = roll;
     return VIRP_OK;
 }
@@ -563,13 +631,17 @@ static int build_canonical_decision(const validator_manifest_t *m,
 {
     int off = 0;
     int w = snprintf(buf, buf_len,
-        "{\"session_id\":\"%s\","
+        "{\"v\":%d,"
+        "\"session_id\":\"%s\","
         "\"decision\":\"%s\","
+        "\"verdict\":\"%s\","
         "\"turn_violation\":%d,"
         "\"prose_hash\":\"%s\","
         "\"assertions\":[",
+        VALIDATOR_VERDICT_VERSION,
         m->session_id,
         validator_decision_str(r->decision),
+        validator_verdict_str(r->verdict),
         (int)r->turn_violation,
         m->prose_hash);
     if (w < 0 || (size_t)w >= buf_len) return -1;
@@ -624,12 +696,22 @@ virp_error_t validator_commit_decision(virp_chain_state_t *chain,
     if (!session_writable(chain, manifest->session_id))
         return VIRP_ERR_INVALID_LENGTH;
 
-    /* Canonical JSON buffer: big enough for MAX_ASSERTIONS plus preamble. */
-    char canonical[8192];
-    int n = build_canonical_decision(manifest, result, canonical, sizeof(canonical));
-    if (n < 0) return VIRP_ERR_BUFFER_TOO_SMALL;
+    /* Canonical JSON, sized from the number of assertions actually being
+     * committed (review finding 4: this was a fixed 8 KiB buffer, so a
+     * turn the parser accepted and the evaluator judged failed here).
+     * Bounded: the count cannot exceed VALIDATOR_MAX_ASSERTIONS. An
+     * allocation failure commits nothing and reports an error — never a
+     * decision the chain does not hold. */
+    if (result->per_assertion_count > VALIDATOR_MAX_ASSERTIONS)
+        return VIRP_ERR_INVALID_LENGTH;
+    size_t cap = VALIDATOR_CANONICAL_BOUND(result->per_assertion_count);
+    char *canonical = malloc(cap);
+    if (canonical == NULL) return VIRP_ERR_BUFFER_TOO_SMALL;
+    int n = build_canonical_decision(manifest, result, canonical, cap);
+    if (n < 0) { free(canonical); return VIRP_ERR_BUFFER_TOO_SMALL; }
 
     sha256_hex((const unsigned char *)canonical, (size_t)n, result->artifact_hash);
+    free(canonical);
 
     char artifact_id[64];
     (void)snprintf(artifact_id, sizeof(artifact_id),

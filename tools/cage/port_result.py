@@ -9,12 +9,27 @@ import struct
 from port_plan import verify,config_lines
 from port_evidence import verified_capture,one_field,preconditions
 
-def capture_after(*,not_before_ns,min_chain_sequence,**bindings):
+def capture_after(*,not_before_ns,after_entry=None,**bindings):
+ """A verified read that provably FOLLOWS a transaction action.
+
+ Frames are bound by the daemon in the device's own gate session
+ (gate_frame), not in the transaction's session, so order can no longer be
+ a sequence comparison within one session. It rests on two daemon-signed
+ clocks instead: the frame's own timestamp must not predate the action
+ (not_before_ns), and the binding entry's chain timestamp must be strictly
+ later than that of `after_entry`, the chain entry recording the action
+ (pass None only where no prior entry exists, e.g. baseline collection).
+ A clock that steps backwards fails this closed.
+ """
  result=verified_capture(**bindings)
  timestamp=struct.unpack_from('!Q',bindings['raw'],12)[0]
  receipt=result['receipt']
  if timestamp<not_before_ns:raise ValueError('observation_predates_transaction_action')
- if receipt.get('session_id')!=bindings['chain_session'] or type(receipt.get('sequence'))is not int or receipt['sequence']<=min_chain_sequence:raise ValueError('observation_chain_order_invalid')
+ if (not isinstance(receipt.get('session_id'),str) or not receipt['session_id'].startswith('gate-enforce:')
+     or type(receipt.get('sequence')) is not int or receipt['sequence']<0):raise ValueError('observation_chain_order_invalid')
+ if after_entry is not None:
+  if (type(receipt.get('timestamp_ns')) is not int or type(after_entry.get('timestamp_ns')) is not int
+      or receipt['timestamp_ns']<=after_entry['timestamp_ns']):raise ValueError('observation_chain_order_invalid')
  return result
 
 def compare(p,outputs,*,restore=False):

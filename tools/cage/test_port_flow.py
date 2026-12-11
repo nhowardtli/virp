@@ -36,9 +36,9 @@ class FlowTests(unittest.TestCase):
   payload=b'VIRP-XO1'+struct.pack('!BBH',typ,1,len(text.encode()))+text.encode()
   timestamp=self.p.wall-(121000000000 if self.failure=='stale' else 0)
   sid=b'x'*16
-  unsigned=struct.pack('!BBBBQQQ16sQ32sI',3,1,1,0,260,timestamp,1,sid,42,hashlib.sha256(cmd.encode()).digest(),len(payload))+payload+b'\0'*32
+  unsigned=struct.pack('!BBBBQQQ16sQ32sI',3,1,1,0,260,timestamp,len(self.calls),sid,42,hashlib.sha256(cmd.encode()).digest(),len(payload))+payload+b'\0'*32
   raw=unsigned+self.p.fixture.key.sign(unsigned);aid='frame-'+str(len(self.calls))
-  self.p.fixture.management({'action':'chain_append','session_id':'test-session','artifact_type':'observation','artifact_id':aid,'artifact_hash':hashlib.sha256(raw).hexdigest(),'artifact_content':'base64:'+base64.b64encode(raw).decode()})
+  self.p.fixture.daemon_bind_frame(raw)
   result=decode(raw,public_key=self.native.public_key,session_id=sid,node_id=260,device_id=42,command=cmd,after_sequence=-1,now_ns=timestamp)
   return {'raw':raw,'result':result,'artifact_id':aid,'receipt':self.native.ledger.verify(raw,'test-session',aid)}
  def test_full_machine_compared_roundtrip(self):

@@ -39,9 +39,21 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, REPO_ROOT)
 
 from api.validator import (  # noqa: E402
-    Decision, Violation, Assertion, build_manifest, validate_turn,
-    execute_with_receipt,
+    Decision, Violation, Verdict, Assertion, build_manifest, validate_turn,
+    execute_with_receipt, attach_banner,
 )
+
+
+class _TrustingBridge:
+    """Stands in for a verifying bridge so the signature-checked paths can
+    be exercised. It verifies nothing and exists only in this test."""
+    def verify_observation(self, raw):
+        return True
+
+
+class _FailingBridge:
+    def verify_observation(self, raw):
+        raise RuntimeError("verifier unavailable")
 
 
 ONODE_BIN = os.environ.get(
@@ -156,6 +168,10 @@ class ValidatorE2E(unittest.TestCase):
     def test_pass_roundtrip(self):
         """A real execution, cited from its receipt → PASS."""
         self.assertEqual(self.receipt.session_id, "gate-enforce:mock-1")
+        # The daemon bound the exact observation bytes this client holds.
+        self.assertTrue(self.receipt.observation_bound)
+        self.assertEqual(self.receipt.frame_sha256,
+                         hashlib.sha256(self.receipt.observation).hexdigest())
         self.assertEqual(len(self.seed_hash), 64)
         prose = "mock-1 is running the expected software version."
         manifest = build_manifest(
@@ -178,6 +194,64 @@ class ValidatorE2E(unittest.TestCase):
         self.assertEqual(r.per_assertion[0][0], Decision.PASS)
         self.assertGreaterEqual(r.chain_sequence, 1)
         self.assertEqual(len(r.chain_entry_hash), 64)
+        self.assertEqual(r.verdict_version, 2)
+        self.assertEqual(r.verdict, Verdict.EVIDENCE_BOUND)
+        self.assertEqual((r.claims_checked, r.claims_bound), (1, 1))
+
+        # No bridge: the daemon said evidence_bound, but nothing checked
+        # that the daemon said it. It must not read as verified.
+        self.assertFalse(r.verified)
+        self.assertEqual(r.effective_verdict, Verdict.UNVERIFIED_RESPONSE)
+        self.assertFalse(r.evidence_bound)
+        self.assertIn("UNVERIFIED", attach_banner(prose, r))
+
+        # A verifier that fails is the same as no verifier.
+        r = validate_turn(self.seed_session, prose, manifest,
+                          socket_path=self.sock_path, bridge=_FailingBridge())
+        self.assertFalse(r.evidence_bound)
+        self.assertIn("UNVERIFIED", attach_banner(prose, r))
+
+        # Only a checked response of an evidence_bound verdict is clean.
+        r = validate_turn(self.seed_session, prose, manifest,
+                          socket_path=self.sock_path, bridge=_TrustingBridge())
+        self.assertTrue(r.evidence_bound)
+        self.assertEqual(attach_banner(prose, r), prose)
+
+    def test_empty_assertions_are_unchecked_not_verified(self):
+        """Review counterexample A: fabricated prose + correct hash +
+        assertions=[] must not be presented as verified."""
+        prose = "The core switch is healthy and BGP is established."
+        manifest = build_manifest(session_id=self.seed_session, prose=prose,
+                                  tool_call_refs=[], assertions=[])
+        r = validate_turn(self.seed_session, prose, manifest,
+                          socket_path=self.sock_path, bridge=_TrustingBridge())
+        self.assertNotEqual(r.decision, Decision.PASS)
+        self.assertEqual(r.decision, Decision.WARN)
+        self.assertEqual(r.verdict, Verdict.NO_CLAIMS_CHECKED)
+        self.assertEqual(r.turn_violation, Violation.NO_CLAIMS_CHECKED)
+        self.assertEqual(r.claims_checked, 0)
+        self.assertFalse(r.evidence_bound)
+        out = attach_banner(prose, r)
+        self.assertIn("UNCHECKED", out)
+        self.assertIn(prose, out)      # labelled, not censored
+
+    def test_read_cannot_back_a_change_claim(self):
+        """A real, fresh read on the right device is the wrong KIND of
+        evidence for a config_change."""
+        prose = "mock-1's configuration was changed."
+        manifest = build_manifest(
+            session_id=self.seed_session, prose=prose,
+            tool_call_refs=[self.seed_hash],
+            assertions=[Assertion(device="mock-1",
+                                  claim_type="config_change",
+                                  evidence_ref=self.seed_hash)])
+        r = validate_turn(self.seed_session, prose, manifest,
+                          socket_path=self.sock_path, bridge=_TrustingBridge())
+        self.assertEqual(r.decision, Decision.BLOCK)
+        self.assertEqual(r.verdict, Verdict.UNSUPPORTED_CLAIMS)
+        self.assertEqual(r.per_assertion[0][1],
+                         Violation.EVIDENCE_KIND_MISMATCH)
+        self.assertNotIn(prose, attach_banner(prose, r))
 
     def test_block_wrong_device(self):
         """mock-1's execution cited for a claim about r1 → BLOCK."""

@@ -807,6 +807,22 @@ $(TEST_EVIDENCE_FI): tests/test_evidence_fi.c
 test-evidence-fi: $(TEST_EVIDENCE_FI)
 	./$(TEST_EVIDENCE_FI)
 
+# LAB-ONLY: evidence failures with a MANDATORY OWNER POLICY attached —
+# before dispatch, after dispatch (execution record, then observation
+# binding), and a process killed between execution and evidence delivery.
+# Same isolation contract: build-fi/ only, never build/, never installed.
+TEST_POLICY_EVIDENCE_FI = build-fi/test_policy_evidence_fi
+.PHONY: test-policy-evidence-fi
+$(TEST_POLICY_EVIDENCE_FI): tests/test_policy_evidence_fi.c
+	$(MAKE) BUILD_DIR=build-fi CFLAGS_EXTRA=-DVIRP_FAULT_INJECT \
+	        LINUX=1 build-fi/libvirp.a
+	rm -f $@
+	$(CC) $(CFLAGS) -DVIRP_FAULT_INJECT $< build-fi/libvirp.a $(LDFLAGS) -o $@
+
+test-policy-evidence-fi: $(TEST_POLICY_EVIDENCE_FI)
+	umask 077; ./$(TEST_POLICY_EVIDENCE_FI)
+all-tests: test-policy-evidence-fi
+
 # LAB-ONLY: APPROVED-APPLY outcome-append failure (V39 item 1). The approved
 # half of the Sep 1 review 1.3 window that SECURITY.md carried as a known
 # limitation: an approved RED apply whose `outcome` closer cannot be chained
@@ -2473,7 +2489,7 @@ test-api:
 	    $(MAKE) --no-print-directory shared >/dev/null; \
 	    python3 -m pytest -q api/test_auth.py api/test_bind_guard.py \
 	        api/test_devices.py api/test_gate_removed.py \
-	        api/test_key_loading.py; \
+	        api/test_key_loading.py tests/test_parse_message_bounds.py; \
 	else \
 	    echo "  *** SKIPPING test-api: fastapi/httpx not importable."; \
 	    echo "      install them with: pip install fastapi httpx pytest"; \
@@ -2580,6 +2596,16 @@ all-tests: test-validator-binding
 # variable. It is a lint on the known variable names, not a proof — the
 # live walk in test-validator-binding is what checks the daemon's actual
 # output.
+# The v3 reference profile is one explicit artefact. This keeps the three
+# things that must agree in step: the opt-in drop-in's flags, the flags the
+# daemon's option parser actually accepts, and what the acceptance fixture
+# enables. It does not install anything and does not touch the default unit.
+.PHONY: check-v3-profile
+check-v3-profile:
+	@echo "=== checking the v3 reference profile is consistent ==="
+	@sh scripts/check-v3-profile.sh
+all-tests: check-v3-profile
+
 .PHONY: check-session-name-producers
 check-session-name-producers:
 	@echo "=== checking session names are built from the native session table ==="
@@ -2644,12 +2670,19 @@ $(BUILD_DIR)/port_native_fixture: tests/port_native_fixture.c $(LIB)
 test-port-native-pipeline: $(BUILD_DIR)/port_native_fixture
 	umask 077; VIRP_PORT_FIXTURE="$(abspath $(BUILD_DIR)/port_native_fixture)" python3 tests/test_port_native_pipeline.py
 
+# Acceptance workflow for the one supported transaction: the production
+# daemon code under a mandatory owner policy, the real Cage consumer, and
+# public-key-only verification of the exported evidence. Simulated device.
+.PHONY: test-acceptance-workflow
+test-acceptance-workflow: $(BUILD_DIR)/port_native_fixture $(TOOL_BIN)
+	umask 077; VIRP_PORT_FIXTURE="$(abspath $(BUILD_DIR)/port_native_fixture)" VIRP_TOOL="$(abspath $(TOOL_BIN))" python3 tests/test_acceptance_workflow.py
+
 .PHONY: test-bundle-encoding
 test-bundle-encoding:
 	python3 tools/bundle/test_export_encoding.py
 all-tests: test-bundle-encoding
 ifeq ($(CISCO),1)
-all-tests: test-port-native-pipeline
+all-tests: test-port-native-pipeline test-acceptance-workflow
 endif
 $(BUILD_DIR)/driver_gns3.o: src/drivers/driver_gns3.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@

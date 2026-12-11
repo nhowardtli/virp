@@ -34,7 +34,8 @@ class NativePipeline(unittest.TestCase):
   (self.root/'approvers.json').write_text(json.dumps(registry));(self.root/'approvers.json').chmod(0o600)
   self.log=open(self.root/'daemon.log','wb');binary=pathlib.Path(os.environ.get('VIRP_PORT_FIXTURE',str(pathlib.Path(__file__).resolve().parents[1]/'build/port_native_fixture')))
   self.assertTrue(binary.is_file(),'native fixture binary must be built; this is not a skipped test')
-  self.proc=subprocess.Popen([str(binary),str(self.root)],stdout=self.log,stderr=self.log)
+  schema=pathlib.Path(__file__).resolve().parents[1]/'deploy/policy-schema.sql'
+  self.proc=subprocess.Popen([str(binary),str(self.root),str(schema)],stdout=self.log,stderr=self.log)
   deadline=time.monotonic()+10
   while not (self.root/'onode.sock').exists():
    if self.proc.poll() is not None:raise AssertionError((self.root/'daemon.log').read_text())
@@ -43,7 +44,17 @@ class NativePipeline(unittest.TestCase):
   self.producer=(self.root/'sign.pub').read_bytes();self.transport=Socket(str(self.root/'onode.sock'))
   self.chain='kestrel-local-port-test';self.approval_session='approval:kestrel-ios@port-test'
   self.ledger=Ledger(self.root/'chain.db',self.transport,self.producer)
-  self.events=EventLedger(self.root/'chain.db',self.transport,self.producer,self.chain)
+  # The transaction-event ledger is written by a TRUSTED collector, not the
+  # agent: under the mandatory owner policy the agent's own chain_append is
+  # refused. The collector's separate identity is simulated by the fixture
+  # (see tests/port_native_fixture.c); the policy's role check and the
+  # signed chain append behind it are the production code.
+  deadline=time.monotonic()+10
+  while not (self.root/'collector.sock').exists():
+   if time.monotonic()>=deadline:raise AssertionError('collector simulation did not start')
+   time.sleep(.02)
+  self.collector=Socket(str(self.root/'collector.sock'))
+  self.events=EventLedger(self.root/'chain.db',self.transport,self.producer,self.chain,append_transport=self.collector)
   (self.root/'records').mkdir();(self.root/'v3-recovery').mkdir()
   self.boot=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text()
   (self.root/'policy.json').write_text(json.dumps({'expires':time.time()+120,'expires_boot':time.clock_gettime(time.CLOCK_BOOTTIME)+120,'boot_id':self.boot,'authorization_sha256':'a'*64}))
@@ -63,7 +74,12 @@ class NativePipeline(unittest.TestCase):
    try:
     with socket.socket(socket.AF_UNIX) as wake:wake.connect(str(self.root/'onode.sock'))
    except OSError:pass
-   self.proc.wait(timeout=35)
+   # Under the mandatory owner policy an agent's socket `shutdown` is refused
+   # (BLACK-01), exactly as in production, so the request above stops nothing.
+   # The fixture is ended by signal; this is cleanup, not restart qualification.
+   try:self.proc.wait(timeout=2)
+   except subprocess.TimeoutExpired:
+    self.proc.terminate();self.proc.wait(timeout=35)
 
   if hasattr(self,'log'):self.log.close()
   if os.environ.get('VIRP_KEEP_PORT_FIXTURE')=='1':
@@ -155,7 +171,7 @@ class NativePipeline(unittest.TestCase):
  def test_native_socket_roundtrip_and_replay(self):
   with self.scope.locked():
    result,runner,transcript=self.model_fixture(['port_prepare_mode_access','port_authorize','port_preflight','port_apply','port_verify','port_restore','port_verify_restored'])
-   self.assertTrue(result['ok']);tid=result['result']['transaction_id']
+   self.assertTrue(result['ok'],result);tid=result['result']['transaction_id']
    self.assertEqual(len(list((self.root/'records').glob('*.request.json'))),7)
    self.assertEqual(runner.completion()['state'],'restored')
    _,body=self.tx._get(tid);native=self.native(body)

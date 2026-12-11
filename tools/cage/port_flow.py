@@ -79,7 +79,7 @@ class PortFlow:
     capture=capture_after(raw=observed['raw'],public_key=self.native.public_key,session_id=bytes.fromhex(result['session_id']),
      node_id=self.native.node_id,device_id=self.native.device_id,command=cmd,after_sequence=-1,now_ns=self.now(),
      ledger=self.native.ledger,chain_session=self.native.chain_session,artifact_id=observed['artifact_id'],
-     not_before_ns=intent['time_ns'],min_chain_sequence=intent_entry['sequence'])
+     not_before_ns=intent['time_ns'],after_entry=intent_entry)
     outputs[names[cmd]]=capture['output']
   if not captures:raise Refused('missing_step_observations')
   if unknown:outcome='unknown'

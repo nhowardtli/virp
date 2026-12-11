@@ -9,14 +9,15 @@ class NativeAdapter(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.calls=[];self.guards=0;self.stops=[]
   self.body={'target':{'device':'kestrel-ios','host':'192.168.255.10','port':'Ethernet0/1','device_node_id':260,'transport_port':22},'plan':plan('interface Ethernet0/1\n shutdown\nend','Ethernet0/1','mode_access'),'verification':['show interfaces Ethernet0/1 switchport','show running-config interface Ethernet0/1'],'precondition_hashes':['a'*64],'native_proposals':proposal_inventory()}
-  self.ledger=SimpleNamespace(db='/unused',verify=lambda raw,sid,aid:{'session_id':sid,'artifact_id':aid,'chain_entry_hash':'b'*64,'sequence':1})
+  self.bound={'session_id':'gate-enforce:kestrel-ios@test','chain_entry_hash':'b'*64}
+  self.ledger=SimpleNamespace(db='/unused',verify=lambda raw,sid,aid:{'session_id':'gate-enforce:kestrel-ios@test','artifact_id':aid,'chain_entry_hash':'b'*64,'sequence':1})
   self.native=NativePort(body=self.body,transport=SimpleNamespace(management=self.management),ledger=self.ledger,records=self.tmp.name,recovery_dir=self.tmp.name,public_key=b'x'*32,node_id=260,chain_session='test',approval_session='approval:kestrel-ios@test',approver_public_key=b'y'*32,operator='test',guard=self.guard,stop=self.stops.append,observer=self.observe,wall_ns=lambda:1000)
  def tearDown(self):self.tmp.cleanup()
  def guard(self):self.guards+=1
  def management(self,q):self.fail('unexpected management request')
  def observe(self,transport,request,**kw):
   self.calls.append((request,kw));raw=b'fixture frame'
-  return raw,{'frame_sha256':hashlib.sha256(raw).hexdigest(),'subtype':7,'output':'fixture','session_id':'1'*32}
+  return raw,{'frame_sha256':hashlib.sha256(raw).hexdigest(),'subtype':7,'output':'fixture','session_id':'1'*32,'chain_entry':self.bound}
  def test_fixed_command_target_and_v3_helper_binding(self):
   r=self.native.observe('show interfaces Ethernet0/1 switchport');q,kw=self.calls[0]
   self.assertEqual(q,{'action':'execute','device':'kestrel-ios','command':'show interfaces Ethernet0/1 switchport'})
@@ -30,6 +31,13 @@ class NativeAdapter(unittest.TestCase):
   read=NativePort(body={'target':self.body['target']},transport=self.native.transport,ledger=self.ledger,records=self.tmp.name,recovery_dir=self.tmp.name,public_key=b'x'*32,node_id=260,chain_session='test',approval_session='approval:kestrel-ios@test',approver_public_key=b'y'*32,operator='test',guard=self.guard,stop=self.stops.append,observer=self.observe,wall_ns=lambda:1000)
   with self.assertRaises(Refused):read.observe(self.body['plan']['forward'])
   read.observe('show interfaces Ethernet0/1 switchport');self.assertEqual(len(self.calls),1)
+ def test_receipt_and_independent_chain_read_must_agree(self):
+  # The daemon's signed receipt names one record; this process's own read of
+  # the chain must find the same one. Any disagreement is refused.
+  for bad in ({'session_id':'gate-enforce:kestrel-ios@test','chain_entry_hash':'c'*64},
+              {'session_id':'gate-enforce:other@test','chain_entry_hash':'b'*64},None):
+   self.bound=bad
+   with self.subTest(bad=bad),self.assertRaisesRegex(Refused,'receipt_and_chain_disagree'):self.native.observe('show interfaces Ethernet0/1 switchport')
  def test_other_command_or_port_never_dispatched(self):
   for cmd in ['reload','show running-config','interface Ethernet0/2 switchport mode access']:
    with self.assertRaises(Refused):self.native.observe(cmd)

@@ -32,17 +32,29 @@ class PreflightComparison(unittest.TestCase):
 class Ordering(unittest.TestCase):
  def setUp(self):
   from test_helper import Contract
-  self.f=Contract();self.f.setUp();self.f.command='show interfaces Ethernet0/1 switchport';self.receipt={'session_id':'chain','sequence':5,'chain_entry_hash':'d'*64};self.calls=0
+  self.f=Contract();self.f.setUp();self.f.command='show interfaces Ethernet0/1 switchport';self.receipt={'session_id':'gate-enforce:sw1','sequence':5,'chain_entry_hash':'d'*64,'timestamp_ns':50};self.calls=0
  def verify(self,*args):self.calls+=1;return self.receipt
  def capture(self,**extra):
   f=self.f;raw=f.frame(body=('canary#'+f.command+'\n'+fixture()['switchport']).encode())
-  args=dict(raw=raw,public_key=f.pub,session_id=f.sid,node_id=256,device_id=55,command=f.command,after_sequence=0,now_ns=f.now,ledger=self,chain_session='chain',artifact_id='id',not_before_ns=f.now,min_chain_sequence=4)
+  args=dict(raw=raw,public_key=f.pub,session_id=f.sid,node_id=256,device_id=55,command=f.command,after_sequence=0,now_ns=f.now,ledger=self,chain_session='chain',artifact_id='id',not_before_ns=f.now,after_entry={'timestamp_ns':40})
   args.update(extra);return capture_after(**args)
  def test_post_apply_observation_accepted(self):self.assertIn('output',self.capture())
  def test_signed_read_predating_apply_refused(self):
   with self.assertRaises(ValueError):self.capture(not_before_ns=self.f.now+1)
  def test_prior_or_other_chain_entry_refused(self):
-  for receipt in [{'session_id':'chain','sequence':4},{'session_id':'other','sequence':9}]:
+  # Not later than the action's entry, not the daemon's gate session, no
+  # usable timestamp, or a malformed sequence: each is refused.
+  for receipt in [{'session_id':'gate-enforce:sw1','sequence':5,'timestamp_ns':40},
+                  {'session_id':'gate-enforce:sw1','sequence':5,'timestamp_ns':39},
+                  {'session_id':'my-own-session','sequence':9,'timestamp_ns':99},
+                  {'session_id':'gate-enforce:sw1','sequence':5},
+                  {'session_id':'gate-enforce:sw1','sequence':-1,'timestamp_ns':99},
+                  {'session_id':'gate-enforce:sw1','sequence':'5','timestamp_ns':99}]:
    self.receipt=receipt
-   with self.assertRaises(ValueError):self.capture()
+   with self.subTest(receipt=receipt),self.assertRaisesRegex(ValueError,'observation_chain_order_invalid'):self.capture()
+ def test_baseline_read_needs_no_prior_entry_but_still_the_gate_session(self):
+  self.receipt={'session_id':'gate-enforce:sw1','sequence':0,'chain_entry_hash':'d'*64}
+  self.assertIn('output',self.capture(after_entry=None))
+  self.receipt={'session_id':'elsewhere','sequence':0}
+  with self.assertRaises(ValueError):self.capture(after_entry=None)
 if __name__=='__main__':unittest.main()

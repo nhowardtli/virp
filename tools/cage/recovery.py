@@ -206,7 +206,57 @@ class Ledger:
         self.transport = transport
         self.append_transport = append_transport or transport
 
+    def verify_frame(self, raw):
+        """Authenticate the DAEMON's binding of an exact v3 frame.
+
+        Observation frames are no longer appended by this helper. The
+        daemon commits each frame it returns in a `gate_frame` record
+        (daemon-reserved type, device gate session) whose body carries
+        the frame's SHA-256. This finds that record by the id the daemon
+        derives from the frame digest, checks its public-key signature,
+        that its stored body hashes to its commitment and names exactly
+        these bytes, and that the whole session verifies.
+        """
+        frame_digest = digest(raw)
+        aid = 'gateframe-' + frame_digest[:32]
+        with sqlite3.connect('file:'+str(Path(self.db).resolve())+'?mode=ro', uri=True) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute("SELECT * FROM chain_entries WHERE artifact_id=? AND artifact_type='gate_frame'", (aid,)).fetchall()
+            if len(rows) != 1:
+                raise ValueError('recovery_evidence_not_unique_in_chain')
+            e = dict(rows[0])
+            verify_entry_signature(e, self.public_key)
+            if not e.get('chain_sig'):
+                raise ValueError('recovery_evidence_unsigned')
+            if not e['session_id'].startswith('gate-enforce:'):
+                raise ValueError('recovery_artifact_type_mismatch')
+            artifacts = db.execute('SELECT artifact_content FROM artifacts WHERE artifact_id=? AND artifact_hash=?', (aid, e['artifact_hash'])).fetchall()
+            if len(artifacts) != 1:
+                raise ValueError('recovery_artifact_missing')
+            b = artifacts[0][0]
+            if isinstance(b, str): b = b.encode()
+            if digest(b) != e['artifact_hash']:
+                raise ValueError('recovery_artifact_mismatch')
+            try:
+                body = json.loads(b)
+            except ValueError as err:
+                raise ValueError('recovery_artifact_mismatch') from err
+            if (not isinstance(body, dict) or body.get('schema') != 'gate_frame/1'
+                    or body.get('frame_sha256') != frame_digest
+                    or body.get('frame_len') != len(raw)):
+                raise ValueError('recovery_artifact_mismatch')
+            sid = e['session_id']
+            high = db.execute('SELECT MAX(sequence) FROM chain_entries WHERE session_id=?',(sid,)).fetchone()[0]
+        result = self.transport.management({'action':'chain_verify','session_id':sid,'from_sequence':0,'to_sequence':high})
+        if result.get('valid') is not True or result.get('entries_checked') != high+1 or result.get('executions_open') != 0:
+            raise ValueError('recovery_chain_invalid')
+        return {k:e[k] for k in ('session_id','sequence','artifact_id','artifact_hash','chain_entry_hash','timestamp_ns')}
+
     def verify(self, raw, sid, aid):
+        if raw[:1] == b'\x03':
+            # A native frame: the daemon's binding, not a client append.
+            # sid/aid are the caller's local labels and do not select it.
+            return self.verify_frame(raw)
         with sqlite3.connect('file:'+str(Path(self.db).resolve())+'?mode=ro', uri=True) as db:
             db.row_factory = sqlite3.Row
             rows = db.execute('SELECT * FROM chain_entries WHERE session_id=? AND artifact_id=? AND artifact_hash=?', (sid, aid, digest(raw))).fetchall()
@@ -214,7 +264,7 @@ class Ledger:
                 raise ValueError('recovery_evidence_not_unique_in_chain')
             e = dict(rows[0])
             verify_entry_signature(e, self.public_key)
-            if e['artifact_type'] != ('observation' if raw[:1] == b'\x03' else 'evidence_item'):
+            if e['artifact_type'] != 'evidence_item':
                 raise ValueError('recovery_artifact_type_mismatch')
             if not e.get('chain_sig'):
                 raise ValueError('recovery_evidence_unsigned')
@@ -246,11 +296,23 @@ class RequesterSocket(Socket):
             raise ValueError('recovery_requester_mismatch')
         self.requester = requester
 
-    def raw(self, request):
-        code = 'import sys,json;sys.path.insert(0,sys.argv[1]);from helper import Socket;sys.stdout.buffer.write(Socket(sys.argv[2]).raw(json.loads(sys.argv[3])))'
-        return subprocess.check_output(['/usr/sbin/runuser','-u',self.requester,'--',
+    def frames(self, request, count):
+        # Each reply frame is relayed length-prefixed so a multi-frame
+        # exchange (observation + receipt) survives the process boundary.
+        code = ('import sys,json,struct;sys.path.insert(0,sys.argv[1]);from helper import Socket;'
+                'fs=Socket(sys.argv[2]).frames(json.loads(sys.argv[3]),int(sys.argv[4]));'
+                'sys.stdout.buffer.write(b"".join(struct.pack("!I",len(f))+f for f in fs))')
+        out = subprocess.check_output(['/usr/sbin/runuser','-u',self.requester,'--',
             '/usr/bin/python3','-I','-c',code,str(Path(__file__).resolve().parent),
-            self.path,json.dumps(request)],timeout=50)
+            self.path,json.dumps(request),str(int(count))],timeout=50)
+        frames = []
+        while out:
+            if len(out) < 4: raise ValueError('short_relayed_reply')
+            n = struct.unpack('!I', out[:4])[0]
+            if n > 65536 or len(out) < 4+n: raise ValueError('short_relayed_reply')
+            frames.append(out[4:4+n]); out = out[4+n:]
+        if len(frames) != count: raise ValueError('short_relayed_reply')
+        return frames
 
 
 def main():

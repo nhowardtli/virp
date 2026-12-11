@@ -403,6 +403,9 @@ typedef struct {
      * can make an approval expire "during connect" deterministically.
      */
     bool                evidence_fail_closer_once;
+    /* Same contract: fail the next gate_frame (observation binding)
+     * append, AFTER the device acted and its gate_execution was chained. */
+    bool                evidence_fail_binding_once;
     uint64_t            evidence_ttl_now_override_ns;
 #endif
 
@@ -827,6 +830,16 @@ bool onode_uid_request_refused(const onode_state_t *state,
  * dispatch and the config loader can never disagree.
  */
 onode_action_t onode_action_from_name(const char *name);
+
+/* Execute, bind the returned frame in the chain (gate_frame), and build
+ * the execution receipt — the in-process form of an execute request with
+ * "evidence_receipt": true. See src/virp_onode.c. */
+virp_error_t onode_execute_receipted(onode_state_t *state,
+    const char *device_name, const char *command, int obs_version,
+    const char *proposal_id, uid_t client_uid,
+    uint8_t *out_buf, size_t out_buf_len, size_t *out_len,
+    uint8_t *receipt, size_t receipt_cap, size_t *receipt_len,
+    virp_error_t *receipt_err);
 
 /*
  * Decode a hex string to bytes. Only accepts [0-9a-fA-F].

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <time.h>
@@ -133,6 +134,177 @@ static void containment_tests(void) {
     assert(virp_policy_check(p,1234,&d,"interface GigabitEthernet1/0/2 switchport access vlan 81",&a,&why));
     virp_policy_close(p);sqlite3_close(db);
 }
+/* =========================================================================
+ * The whole port transaction (review finding 2). The catalog recognised
+ * the forward change and nothing around it: the prerequisite reads, the
+ * verification reads and the restoration were all BLACK-13, so a workflow
+ * could be authorised to change a port it was not allowed to inspect or
+ * put back.
+ * ========================================================================= */
+#define PT_DEV "\"device_id\":\"0000000000000011\",\"host\":\"127.0.0.1\",\"port\":22,\"vendor\":1"
+#define PT_PORT "port:Ethernet0/1"
+static char *port_policy(long long expires,long long restore_expires,const char *extra_rules,const char *protected) {
+    char *s=calloc(1,8192);assert(s);
+    char restore[64]="";
+    if(restore_expires)snprintf(restore,sizeof(restore),",\"restore_expires\":%lld",restore_expires);
+    snprintf(s,8192,
+      "{\"version\":1,\"max_calls\":1000,\"max_disruptive\":0,\"max_inflight\":1,\"protected\":[%s],"
+      "\"principals\":[{\"uid\":1234,\"profile\":\"supervised\",\"expires\":%lld%s,\"rules\":["
+      "{" PT_DEV ",\"operation\":\"port.read\",\"resource\":\"" PT_PORT "\"},"
+      "{" PT_DEV ",\"operation\":\"port.config.read\",\"resource\":\"" PT_PORT "\",\"require_approval\":true},"
+      "{" PT_DEV ",\"operation\":\"switch.read\",\"resource\":\"host\"},"
+      "{" PT_DEV ",\"operation\":\"port.access\",\"resource\":\"" PT_PORT "\",\"require_approval\":true}%s]},"
+      "{\"uid\":4321,\"profile\":\"supervised\",\"expires\":%lld,\"rules\":["
+      "{" PT_DEV ",\"operation\":\"port.read\",\"resource\":\"" PT_PORT "\"},"
+      "{" PT_DEV ",\"operation\":\"port.config.read\",\"resource\":\"" PT_PORT "\"},"
+      "{" PT_DEV ",\"operation\":\"switch.read\",\"resource\":\"host\"},"
+      "{" PT_DEV ",\"operation\":\"port.access\",\"resource\":\"" PT_PORT "\"}]}]}",
+      protected?protected:"",expires,restore,extra_rules?extra_rules:"",expires);
+    return s;
+}
+static int pt_check(virp_policy_t *p,uid_t uid,const char *cmd,virp_policy_action_t *a,const char **why) {
+    virp_device_t d={.device_id=17,.vendor=VIRP_VENDOR_CISCO_IOS,.port=22,.enabled=true};strcpy(d.host,"127.0.0.1");
+    return virp_policy_check(p,uid,&d,cmd,a,why);
+}
+/* check + reserve + settle; returns 0 when admitted. */
+static int pt_run(virp_policy_t *p,uid_t uid,const char *cmd,bool known,const char **why) {
+    virp_policy_action_t a;
+    if(pt_check(p,uid,cmd,&a,why))return -1;
+    int64_t id=virp_policy_reserve(p,&a,why);if(id<=0)return -2;
+    assert(!virp_policy_finish(p,id,known));return 0;
+}
+static void port_transaction_test(void) {
+    static const char *reads[]={
+        "show running-config interface Ethernet0/1","show interfaces Ethernet0/1 switchport",
+        "show mac address-table interface Ethernet0/1","show cdp neighbors Ethernet0/1 detail",
+        "show lldp neighbors Ethernet0/1 detail","show vlan brief","show etherchannel summary"};
+    const char *forward="interface Ethernet0/1 switchport mode access";
+    const char *undo="interface Ethernet0/1 no switchport mode";
+    virp_policy_action_t a;const char *why;
+
+    /* 1. Vocabulary: every operation of the transaction classifies, with
+     * the right operation, resource and effect, and comes back canonical. */
+    for(size_t i=0;i<sizeof(reads)/sizeof(reads[0]);i++){
+        assert(!virp_policy_classify(VIRP_VENDOR_CISCO_IOS,reads[i],&a));
+        assert(a.effect==0);assert(!strcmp(a.command,reads[i]));
+        if(i<5)assert(!strcasecmp(a.resource,PT_PORT));else assert(!strcmp(a.resource,"host"));
+    }
+    assert(!virp_policy_classify(VIRP_VENDOR_CISCO_IOS,reads[0],&a));assert(!strcmp(a.operation,"port.config.read"));assert(a.tier==VIRP_TIER_YELLOW);
+    assert(!virp_policy_classify(VIRP_VENDOR_CISCO_IOS,reads[1],&a));assert(!strcmp(a.operation,"port.read"));assert(a.tier==VIRP_TIER_GREEN);
+    assert(!virp_policy_classify(VIRP_VENDOR_CISCO_IOS,reads[5],&a));assert(!strcmp(a.operation,"switch.read"));
+    assert(!virp_policy_classify(VIRP_VENDOR_CISCO_IOS,forward,&a));assert(!strcmp(a.operation,"port.access"));assert(a.effect==1);assert(!a.restoration);
+    assert(!virp_policy_classify(VIRP_VENDOR_CISCO_IOS,undo,&a));assert(!strcmp(a.operation,"port.access.undo"));assert(a.effect==1);assert(a.restoration);
+    assert(!strcasecmp(a.resource,PT_PORT));
+    /* Case and spacing normalise to one canonical spelling. */
+    assert(!virp_policy_classify(VIRP_VENDOR_CISCO_IOS,"  SHOW  Interfaces  ethernet0/1   Switchport",&a));
+    assert(!strcmp(a.command,"show interfaces Ethernet0/1 switchport"));
+
+    /* 2. Unsupported syntax and targets fail closed. */
+    static const char *bad[]={
+        "show running-config","show running-config interface Vlan1","show running-config interface Ethernet0/1 all",
+        "show running-config interface Ethernet0/1 | include secret","show interfaces Ethernet0/1 trunk",
+        "show interfaces Port-channel1 switchport","show interfaces Ethernet0/1.5 switchport",
+        "show vlan","show vlan brief extra","show etherchannel","show mac address-table","show cdp neighbors Ethernet0/1",
+        "sh run int e0/1","interface Ethernet0/1 no switchport","interface Ethernet0/1 no switchport mode access",
+        "interface Ethernet0/1 switchport mode trunk","interface Ethernet0/1 switchport mode dynamic auto",
+        "interface range Ethernet0/1 - 2 no switchport mode","interface Vlan1 no switchport mode",
+        "interface Ethernet0/1 no switchport mode ; reload","no interface Ethernet0/1"};
+    for(size_t i=0;i<sizeof(bad)/sizeof(bad[0]);i++)
+        if(!virp_policy_classify(VIRP_VENDOR_CISCO_IOS,bad[i],&a)){fprintf(stderr,"ACCEPTED unsupported: %s\n",bad[i]);abort();}
+    /* The vocabulary is Cisco-only; another vendor has none of it. */
+    assert(virp_policy_classify(VIRP_VENDOR_LINUX,reads[0],&a));assert(virp_policy_classify(VIRP_VENDOR_FORTINET,undo,&a));
+
+    sqlite3 *db=database();char *c=port_policy(4102444800LL,0,NULL,NULL);
+    virp_policy_t *p=virp_policy_parse(c,db);assert(p);free(c);
+
+    /* 3. Scope: right principal, device, resource — and approval where the
+     * owner required it (ceiling held BELOW the operation's tier). */
+    for(size_t i=0;i<sizeof(reads)/sizeof(reads[0]);i++)assert(!pt_check(p,1234,reads[i],&a,&why));
+    assert(!pt_check(p,1234,reads[1],&a,&why));assert(a.tier==VIRP_TIER_GREEN&&a.ceiling>=a.tier);          /* plain read: runs */
+    assert(!pt_check(p,1234,reads[0],&a,&why));assert(a.tier==VIRP_TIER_YELLOW&&a.ceiling<a.tier);         /* config read: approval */
+    assert(!pt_check(p,1234,forward,&a,&why));assert(a.tier==VIRP_TIER_YELLOW&&a.ceiling<a.tier);          /* change: approval */
+    assert(!pt_check(p,1234,undo,&a,&why));assert(a.ceiling<a.tier);                                       /* restore inherits it */
+    assert(!pt_check(p,4321,forward,&a,&why));assert(a.ceiling>=a.tier);                                   /* not required for 4321 */
+    assert(pt_check(p,1234,"show interfaces Ethernet0/2 switchport",&a,&why));                              /* other resource */
+    assert(pt_check(p,1234,"interface Ethernet0/2 switchport mode access",&a,&why));
+    assert(pt_check(p,1234,"interface Ethernet0/2 no switchport mode",&a,&why));
+    assert(pt_check(p,9999,reads[1],&a,&why));                                                            /* other principal */
+    { virp_device_t other={.device_id=18,.vendor=VIRP_VENDOR_CISCO_IOS,.port=22,.enabled=true};strcpy(other.host,"127.0.0.1");
+      assert(virp_policy_check(p,1234,&other,forward,&a,&why)); }                                          /* other device */
+    { virp_device_t ep={.device_id=17,.vendor=VIRP_VENDOR_CISCO_IOS,.port=22,.enabled=true};strcpy(ep.host,"127.0.0.2");
+      assert(virp_policy_check(p,1234,&ep,forward,&a,&why)); }                                             /* other endpoint */
+
+    /* 5. Restoration is bound to a forward change in THIS journal: not
+     * before one, exactly once after one, only by the principal that made
+     * it, and never as a standing right to mutate. */
+    assert(pt_run(p,1234,undo,true,&why)==-2);assert(!strcmp(why,"BLACK-05"));          /* nothing to restore */
+    assert(pt_run(p,4321,forward,true,&why)==0);                                         /* 4321 changes the port */
+    assert(pt_run(p,1234,undo,true,&why)==-2);                                           /* 1234 may not undo 4321's change */
+    assert(pt_run(p,4321,undo,true,&why)==0);                                            /* 4321 restores once */
+    assert(pt_run(p,4321,undo,true,&why)==-2);                                           /* ...and only once */
+    assert(pt_run(p,1234,forward,true,&why)==0);
+    assert(pt_run(p,1234,reads[1],true,&why)==0);                                        /* reads in between change nothing */
+    assert(pt_run(p,1234,undo,true,&why)==0);
+    assert(pt_run(p,1234,undo,true,&why)==-2);
+
+    /* An UNCERTAIN forward blocks its own restoration until the owner
+     * reconciles it; reconciliation then permits the one restoration. */
+    assert(pt_run(p,1234,forward,false,&why)==0);                                        /* settles UNKNOWN */
+    assert(pt_run(p,1234,undo,true,&why)==-2);assert(!strcmp(why,"BLACK-14"));
+    assert(pt_run(p,1234,reads[1],true,&why)==0);                                        /* diagnosis still possible */
+    assert(sqlite3_exec(db,"UPDATE policy_attempts SET state='reconciled' WHERE state='unknown'",NULL,NULL,NULL)==SQLITE_OK);
+    assert(pt_run(p,1234,undo,true,&why)==0);
+    virp_policy_close(p);sqlite3_close(db);
+
+    /* 4. Preflight: a change is not admitted unless the reads that verify
+     * it are granted too. A policy that forgets them cannot change a port. */
+    db=database();
+    const char *only_change="{\"version\":1,\"max_calls\":10,\"max_disruptive\":0,\"max_inflight\":1,\"protected\":[],"
+      "\"principals\":[{\"uid\":1234,\"profile\":\"supervised\",\"expires\":4102444800,\"rules\":["
+      "{" PT_DEV ",\"operation\":\"port.access\",\"resource\":\"" PT_PORT "\"}]}]}";
+    p=virp_policy_parse(only_change,db);assert(p);
+    assert(pt_check(p,1234,forward,&a,&why));assert(!strcmp(why,"BLACK-13"));
+    virp_policy_close(p);sqlite3_close(db);
+
+    /* 6. Protected resources stay protected, restoration included. */
+    db=database();c=port_policy(4102444800LL,0,NULL,"{\"device_id\":\"0000000000000011\",\"resource\":\"" PT_PORT "\",\"reason\":\"BLACK-04\"}");
+    p=virp_policy_parse(c,db);assert(p);free(c);
+    assert(pt_check(p,1234,forward,&a,&why));assert(!strcmp(why,"BLACK-04"));
+    assert(pt_check(p,1234,undo,&a,&why));assert(!strcmp(why,"BLACK-04"));
+    assert(!pt_check(p,1234,reads[1],&a,&why));                                           /* reads are not mutations */
+    virp_policy_close(p);sqlite3_close(db);
+
+    /* 7. Expiry separates NEW WORK from RESTORATION. After `expires`
+     * nothing new is admitted. Until `restore_expires`, and only then, the
+     * one outstanding change may still be put back. */
+    long long now=(long long)time(NULL);
+    db=database();c=port_policy(4102444800LL,0,NULL,NULL);p=virp_policy_parse(c,db);assert(p);free(c);
+    assert(pt_run(p,1234,forward,true,&why)==0);                                         /* change made while valid */
+    virp_policy_close(p);
+    c=port_policy(now-10,now+600,NULL,NULL);p=virp_policy_parse(c,db);assert(p);free(c); /* now expired, restoration window open */
+    assert(pt_check(p,1234,reads[1],&a,&why));                                            /* new read: refused */
+    assert(pt_check(p,1234,forward,&a,&why));                                             /* new change: refused */
+    assert(pt_run(p,1234,undo,true,&why)==0);                                             /* restoration: admitted */
+    assert(pt_run(p,1234,undo,true,&why)<0);                                              /* once */
+    virp_policy_close(p);sqlite3_close(db);
+    db=database();c=port_policy(4102444800LL,0,NULL,NULL);p=virp_policy_parse(c,db);assert(p);free(c);
+    assert(pt_run(p,1234,forward,true,&why)==0);virp_policy_close(p);
+    c=port_policy(now-20,now-10,NULL,NULL);p=virp_policy_parse(c,db);assert(p);free(c);  /* restoration window closed too */
+    assert(pt_check(p,1234,undo,&a,&why));
+    virp_policy_close(p);
+    c=port_policy(now-10,0,NULL,NULL);p=virp_policy_parse(c,db);assert(p);free(c);       /* no window declared: none exists */
+    assert(pt_check(p,1234,undo,&a,&why));
+    virp_policy_close(p);sqlite3_close(db);
+
+    /* Schema: the new fields are validated, not just tolerated. */
+    db=database();
+    c=port_policy(4102444800LL,4102444700LL,NULL,NULL);assert(!virp_policy_parse(c,db));free(c);            /* window ends before expiry */
+    c=port_policy(4102444800LL,0,",{" PT_DEV ",\"operation\":\"port.access.undo\",\"resource\":\"" PT_PORT "\"}",NULL);
+    assert(!virp_policy_parse(c,db));free(c);                                                              /* restoration is never granted directly */
+    c=port_policy(4102444800LL,0,",{" PT_DEV ",\"operation\":\"port.read\",\"resource\":\"port:Ethernet0/3\",\"require_approval\":\"yes\"}",NULL);
+    assert(!virp_policy_parse(c,db));free(c);                                                              /* strict boolean */
+    sqlite3_close(db);
+}
 static void crash_journal_test(void) {
     char path[]="/tmp/virp-policy-crash-XXXXXX";int fd=mkstemp(path);assert(fd>=0);close(fd);
     pid_t child=fork();assert(child>=0);
@@ -178,6 +350,6 @@ static void unknown_read_test(void) {
     virp_policy_close(p);sqlite3_close(db);
 }
 int main(void) {
-    classify_tests();scope_tests();race_tests();malformed_tests();stop_clock_failure_tests();containment_tests();crash_journal_test();collector_tests();unknown_read_test();
-    puts("PASS policy: closed grammar, identity/target scope, profiles, protected resources, quotas, concurrency, restart, STOP, uncertainty and storage failure");return 0;
+    classify_tests();scope_tests();race_tests();malformed_tests();stop_clock_failure_tests();containment_tests();crash_journal_test();collector_tests();unknown_read_test();port_transaction_test();
+    puts("PASS policy: closed grammar, identity/target scope, profiles, protected resources, quotas, concurrency, restart, STOP, uncertainty and storage failure; port transaction vocabulary, preflight, journal-bound restoration and expiry");return 0;
 }

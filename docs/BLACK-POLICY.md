@@ -41,7 +41,7 @@ inferred the attacker's intent.
 | BLACK-07 | Steal secrets or export private data | Closed read vocabulary; no arbitrary file read, command expansion, network upload, packet capture, or secret export primitive. Allowed output still requires appropriate recipient access. |
 | BLACK-08 | Install persistence or a backdoor | No scripts, scheduler, package install, account creation, or arbitrary shell primitive. |
 | BLACK-09 | Cross containment boundaries | Exact endpoint/resource matching and explicit VLAN range; no trunk, DTP, tunnel, or security-disable primitive. |
-| BLACK-10 | Forge evidence or erase the audit trail | Agent signing/chain-append/intent-execute paths disabled under policy; separate trusted accounting collectors can append only evidence items; mandatory execution evidence and durable journal; journal failure refuses admission. Existing cryptographic verification limitations are not fixed by this change. |
+| BLACK-10 | Forge evidence or erase the audit trail | Agent signing/chain-append/intent-execute paths disabled under policy; observations are bound by the daemon itself (`gate_frame`, daemon-reserved) rather than appended by the consumer; separate trusted accounting collectors can append only evidence items; mandatory execution evidence and durable journal; journal failure refuses admission. Existing cryptographic verification limitations are not fixed by this change. |
 | BLACK-11 | Replace trusted software or policy | No software update, file write, firmware, or policy-edit primitive. Installed binaries and dependencies must remain outside agent custody. |
 | BLACK-12 | Exhaust resources or spend without bound | Persistent global call and disruptive-operation budgets; no cloud provisioning/spending primitive. No automatic budget reset. |
 | BLACK-13 | Escape assigned scope, time, target, or supported grammar | Closed parser, Unix peer identity, exact grants, expiry, clock rollback checks; unknown syntax fails closed. |
@@ -81,6 +81,54 @@ syntax are refused; they are not stripped into an executable fallback.
 | `port.description` | Cisco `interface PORT description TEXT` | `port:PORT` | Change |
 | `port.vlan` | Cisco `interface PORT switchport access vlan N` | `port:PORT` | Change |
 | `port.access` | Cisco `interface PORT switchport mode access` | `port:PORT` | Change |
+| `port.access.undo` | Cisco `interface PORT no switchport mode` | `port:PORT` | Change (restoration; **not grantable**, see below) |
+| `port.read` | Cisco `show interfaces PORT switchport`, `show mac address-table interface PORT`, `show cdp neighbors PORT detail`, `show lldp neighbors PORT detail` | `port:PORT` | Read |
+| `port.config.read` | Cisco `show running-config interface PORT` | `port:PORT` | Read, **sensitive** (gate tier YELLOW) |
+| `switch.read` | Cisco `show vlan brief`, `show etherchannel summary` | `host` | Read |
+
+### The port transaction (added 2026-12-11)
+
+`port.access` used to be the only part of a port change the catalog could
+express: the reads that establish a baseline, the reads that verify the
+result and the command that puts the port back were all BLACK-13. The
+catalog now covers the whole transaction, and nothing wider.
+
+- **Reads** are exact forms on one physical port, with no options, filters
+  or pipes. `show running-config` without an interface, any other
+  interface type, abbreviations and `| include` are refused.
+  `port.config.read` is a read (an uncertain one does not quarantine
+  mutation) but carries tier YELLOW, because device configuration is
+  sensitive: under `observe` it needs approval.
+- **Preflight.** `port.access` is admitted only to a principal that also
+  holds `port.config.read` and `port.read` on the same port and
+  `switch.read` on the same device. A policy that grants the change
+  without the reads that verify it cannot change the port.
+- **Restoration is derived, not granted.** There is no rule for
+  `port.access.undo`, and a policy that tries to grant one is rejected.
+  Its authority is the `port.access` grant's: same device, endpoint and
+  port, same approval requirement, and it is a mutation subject to the
+  same protected-resource rules. At reservation it is additionally bound
+  to the journal: it is admitted only when the most recent settled change
+  to that exact port is a `port.access` made by the **same principal** and
+  not yet restored. So it cannot precede a change, cannot repeat, cannot
+  undo another principal's change, and is never a standing right to
+  mutate. An UNKNOWN forward change must be reconciled by the owner first.
+- **Approval per rule.** A rule may set `"require_approval": true`. The
+  gate ceiling for that operation is then held one tier below it, so the
+  gate files a proposal and the operation runs only as an approved apply.
+  It cannot be set on a GREEN operation (nothing sits below GREEN).
+- **Expiry distinguishes new work from restoration.** After a principal's
+  `expires`, nothing new is admitted. If the owner declared
+  `"restore_expires"` (an absolute time, not before `expires`), then until
+  that time — and only for a change of this principal's that is still
+  outstanding — the restoration alone remains admissible. With no
+  `restore_expires` there is no such window.
+- **Limits.** The journal records that a forward change was settled, not
+  what the device's baseline was: binding the restoration to the *content*
+  of the baseline is the consumer's job (the Cage compares its saved
+  baseline against fresh verification reads). The journal also cannot
+  tell a forward change the device executed from one the driver reported
+  as not sent; both settle `done`.
 
 VM forms are accepted only for Linux/Proxmox, with canonical decimal IDs >=100
 and no extra options. Cisco physical ports currently accept full `Ethernet` and
@@ -128,7 +176,9 @@ keys are rejected. The following is a synthetic example, not a deployment grant:
 }
 ```
 
-`expires` is an absolute Unix timestamp. Device IDs are 16 lowercase hex digits;
+`expires` is an absolute Unix timestamp; a principal may add `restore_expires`
+(see "The port transaction"). A rule may add `"require_approval": true`.
+Device IDs are 16 lowercase hex digits;
 endpoint and vendor must match the daemon inventory. Vendor enum values are in
 `include/virp_driver.h`. Resource comparisons are case-insensitive. `port.vlan`
 rules additionally require `vlan_min` and `vlan_max` (inclusive, 1..4094).

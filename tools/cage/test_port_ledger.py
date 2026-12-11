@@ -19,12 +19,21 @@ class LedgerTests(unittest.TestCase):
   if q['action']=='chain_verify':return {'valid':not self.broken,'entries_checked':q['to_sequence']+1,'executions_open':0}
   self.calls+=1
   seq=self.db.execute('select count(*) from chain_entries').fetchone()[0]
-  e=dict(artifact_hash=q['artifact_hash'],artifact_hash_alg='sha256',artifact_id=q['artifact_id'],artifact_schema_version=1,artifact_type=q.get('artifact_type','evidence_item'),monotonic_ns=1,previous_entry_hash='0'*64,sequence=seq,session_id=q['session_id'],signer_node_id=260,signer_org_id='test',timestamp_ns=1)
+  e=dict(artifact_hash=q['artifact_hash'],artifact_hash_alg='sha256',artifact_id=q['artifact_id'],artifact_schema_version=1,artifact_type=q.get('artifact_type','evidence_item'),monotonic_ns=seq+1,previous_entry_hash='0'*64,sequence=seq,session_id=q['session_id'],signer_node_id=260,signer_org_id='test',timestamp_ns=seq+1)
   raw=canonical(e);e.update(chain_entry_hash=hashlib.sha256(raw).hexdigest(),chain_sig_key_id=hashlib.sha256(self.pub).hexdigest()[:32],chain_sig=self.key.sign(b'VIRP-CHAIN-ENTRY-SIG-v1\0'+raw).hex())
   self.db.execute('INSERT INTO chain_entries VALUES('+','.join('?' for _ in e)+')',tuple(e.values()))
   self.db.execute('INSERT INTO artifacts VALUES(?,?,?)',(q['artifact_id'],q['artifact_hash'],q['artifact_content']));self.db.commit()
   if self.lose_reply:raise TimeoutError('append reply lost')
   return {'ok':True}
+ def daemon_bind_frame(self,raw,device='kestrel-ios'):
+  """Emulates the DAEMON binding a frame it returned (a gate_frame record in
+  the device's gate session). Not a client append: no socket client can
+  mint this type, and the cage helper never calls chain_append for frames."""
+  fd=hashlib.sha256(raw).hexdigest()
+  body=json.dumps({'schema':'gate_frame/1','device':device,'frame_sha256':fd,'frame_len':len(raw),'wire_version':raw[0]},separators=(',',':'))
+  self.management({'action':'chain_append','session_id':'gate-enforce:'+device+'@test','artifact_type':'gate_frame',
+                   'artifact_id':'gateframe-'+fd[:32],'artifact_hash':hashlib.sha256(body.encode()).hexdigest(),'artifact_content':body})
+  self.calls-=1  # not one of the helper's own appends
  def test_proof_requires_existing_verified_entry(self):
   with self.assertRaises(ValueError):self.ledger.proof(self.event)
   self.assertEqual(self.calls,0)

@@ -97,12 +97,13 @@ typedef struct {
     const char *executed_reported;
     int         with_body;       /* 0 = entry-only (commitment, no body)   */
     const char *raw_body;        /* non-NULL = store exactly this          */
+    const char *success;         /* JSON literal, NULL = true              */
 } exec_spec_t;
 
 static exec_spec_t exec_ok(const char *device)
 {
     exec_spec_t s = { device, device, "gate_execution", "gate_execution/2",
-                      "GREEN", "true", "true", 1, NULL };
+                      "GREEN", "true", "true", 1, NULL, NULL };
     return s;
 }
 
@@ -122,9 +123,10 @@ static virp_error_t seed_exec(virp_chain_state_t *st, const exec_spec_t *sp,
             "{\"schema\":\"%s\",\"device\":\"%s\",\"driver\":\"mock\","
             "\"command\":\"show version\",%s"
             "\"decision\":\"auto-execute\",\"executed\":%s,"
-            "\"executed_reported\":%s,\"success\":true,\"nonce\":%d}",
+            "\"executed_reported\":%s,\"success\":%s,\"nonce\":%d}",
             sp->schema, sp->body_device, tier, sp->executed,
-            sp->executed_reported, ++exec_nonce);
+            sp->executed_reported, sp->success ? sp->success : "true",
+            ++exec_nonce);
     }
     sha256_hex((const unsigned char *)body, strlen(body), hash_out);
 
@@ -975,7 +977,7 @@ static void test_exec_evidence_survives_lookalike_flood(void)
     exec_spec_t sp = exec_ok("sw3");
     sp.raw_body = "{\"schema\":\"gate_execution/2\",\"device\":\"sw3\","
                   "\"classified_tier\":\"GREEN\",\"executed\":true,"
-                  "\"executed_reported\":true}";
+                  "\"executed_reported\":true,\"success\":true}";
     ASSERT(seed_exec(&st, &sp, h, NULL) == VIRP_OK, "seed real");
     for (int i = 0; i < 40; i++) {
         char sess[32], aid[32];
@@ -1171,6 +1173,250 @@ static void test_run_turn_on_epoch_node(void)
 }
 
 /* =========================================================================
+ * Verdict semantics v2 (review finding 3)
+ * ========================================================================= */
+
+/* Counterexample A: fabricated factual prose, its correct hash, and
+ * assertions=[] used to come back decision=pass. */
+static void test_verdict_empty_assertions_is_not_a_pass(void)
+{
+    TEST("#3A empty assertions: no_claims_checked / warn, never pass");
+    virp_chain_state_t st; ASSERT(open_chain(&st), "chain");
+    const char *prose = "BGP peer 10.0.0.1 is established and the core is healthy.";
+    char ph[65]; sha256_hex((const unsigned char *)prose, strlen(prose), ph);
+    char json[512];
+    int n = snprintf(json, sizeof(json),
+        "{\"session_id\":\"s-empty\",\"prose_hash\":\"%s\","
+        "\"tool_call_refs\":[],\"assertions\":[]}", ph);
+    static validator_result_t r;
+    ASSERT(validator_run_turn(&st, json, (size_t)n, prose, strlen(prose),
+                              "fb", &r) == VIRP_OK, "run");
+    ASSERT(r.decision != VALIDATOR_DECISION_PASS, "must not be PASS");
+    ASSERT(r.decision == VALIDATOR_DECISION_WARN, "warn");
+    ASSERT(r.verdict == VALIDATOR_VERDICT_NO_CLAIMS_CHECKED, "verdict");
+    ASSERT(r.turn_violation == VALIDATOR_VIOLATION_NO_CLAIMS_CHECKED, "turn code");
+    ASSERT(r.claims_bound == 0, "nothing bound");
+    ASSERT(r.chain_sequence >= 0, "still committed");
+
+    /* A wrong prose hash with no assertions is an invalid turn, not a
+     * "no claims" warning: the stronger finding wins. */
+    json[strlen("{\"session_id\":\"s-empty\",\"prose_hash\":\"")] ^= 1;
+    ASSERT(validator_run_turn(&st, json, (size_t)n, prose, strlen(prose),
+                              "fb", &r) == VIRP_OK, "run 2");
+    ASSERT(r.decision == VALIDATOR_DECISION_BLOCK, "block");
+    ASSERT(r.verdict == VALIDATOR_VERDICT_INVALID_TURN, "invalid turn");
+    virp_chain_destroy(&st);
+    PASS();
+}
+
+/* One judged assertion plus the verdict it produced. */
+static int judge_v(virp_chain_state_t *st, const char *device, const char *claim,
+                   const char *ev, validator_verdict_t *verdict)
+{
+    const char *prose = "p";
+    char ph[65]; sha256_hex((const unsigned char *)prose, 1, ph);
+    char json[1024];
+    int n;
+    if (ev)
+        n = snprintf(json, sizeof(json),
+            "{\"session_id\":\"turn-v\",\"prose_hash\":\"%s\","
+            "\"tool_call_refs\":[\"%s\"],\"assertions\":[{\"device\":\"%s\","
+            "\"claim_type\":\"%s\",\"evidence_ref\":\"%s\"}]}",
+            ph, ev, device, claim, ev);
+    else
+        n = snprintf(json, sizeof(json),
+            "{\"session_id\":\"turn-v\",\"prose_hash\":\"%s\","
+            "\"tool_call_refs\":[],\"assertions\":[{\"device\":\"%s\","
+            "\"claim_type\":\"%s\",\"evidence_ref\":null}]}", ph, device, claim);
+    static validator_result_t r;
+    if (validator_run_turn(st, json, (size_t)n, prose, 1, "fb", &r) != VIRP_OK)
+        return -1;
+    *verdict = r.verdict;
+    return (int)r.per_assertion[0].violation;
+}
+
+static void test_verdict_kind_and_result_must_fit_the_claim(void)
+{
+    TEST("#3 claim/evidence kind: read≠change, failed command refutes");
+    virp_chain_state_t st; ASSERT(open_chain(&st), "chain");
+    char green[65], yellow[65], failed[65];
+    validator_verdict_t v;
+    exec_spec_t g = exec_ok("sw3"), y = exec_ok("sw3"), f = exec_ok("sw3");
+    y.tier = "YELLOW";
+    f.tier = "YELLOW"; f.success = "false";
+    ASSERT(seed_exec(&st, &g, green, NULL) == VIRP_OK, "seed read");
+    ASSERT(seed_exec(&st, &y, yellow, NULL) == VIRP_OK, "seed change");
+    ASSERT(seed_exec(&st, &f, failed, NULL) == VIRP_OK, "seed failed change");
+
+    /* Legitimate, supported claims. */
+    ASSERT(judge_v(&st, "sw3", "state_read", green, &v) == VALIDATOR_VIOLATION_NONE, "read/read");
+    ASSERT(v == VALIDATOR_VERDICT_EVIDENCE_BOUND, "bound");
+    ASSERT(judge_v(&st, "sw3", "config_change", yellow, &v) == VALIDATOR_VIOLATION_NONE, "change/change");
+    ASSERT(v == VALIDATOR_VERDICT_EVIDENCE_BOUND, "bound");
+    ASSERT(judge_v(&st, "sw3", "state_change", yellow, &v) == VALIDATOR_VIOLATION_NONE, "state_change/change");
+
+    /* A read does not establish that anything was changed. */
+    ASSERT(judge_v(&st, "sw3", "config_change", green, &v)
+           == VALIDATOR_VIOLATION_EVIDENCE_KIND_MISMATCH, "read cited for config_change");
+    ASSERT(v == VALIDATOR_VERDICT_UNSUPPORTED_CLAIMS, "unsupported");
+    ASSERT(judge_v(&st, "sw3", "state_change", green, &v)
+           == VALIDATOR_VIOLATION_EVIDENCE_KIND_MISMATCH, "read cited for state_change");
+    /* ...and having sent a change is not a reading of the result. */
+    ASSERT(judge_v(&st, "sw3", "state_read", yellow, &v)
+           == VALIDATOR_VIOLATION_EVIDENCE_KIND_MISMATCH, "change cited for state_read");
+
+    /* Contradictory: the command ran and the device said it failed. */
+    ASSERT(judge_v(&st, "sw3", "config_change", failed, &v)
+           == VALIDATOR_VIOLATION_EVIDENCE_COMMAND_FAILED, "failed change");
+    ASSERT(v == VALIDATOR_VERDICT_UNSUPPORTED_CLAIMS, "unsupported");
+    /* A non-boolean success is not success. */
+    exec_spec_t odd = exec_ok("sw3"); odd.success = "\"true\"";
+    char oh[65];
+    ASSERT(seed_exec(&st, &odd, oh, NULL) == VIRP_OK, "seed odd");
+    ASSERT(judge_v(&st, "sw3", "state_read", oh, &v)
+           == VALIDATOR_VIOLATION_EVIDENCE_COMMAND_FAILED, "string success");
+
+    /* Missing evidence stays distinguishable from all of the above. */
+    ASSERT(judge_v(&st, "sw3", "state_read", NULL, &v)
+           == VALIDATOR_VIOLATION_NO_EVIDENCE_STATE_READ, "no evidence read");
+    ASSERT(v == VALIDATOR_VERDICT_UNEVIDENCED_CLAIMS, "unevidenced");
+    ASSERT(judge_v(&st, "sw3", "config_change", NULL, &v)
+           == VALIDATOR_VIOLATION_NO_EVIDENCE_STATE_CHANGE, "no evidence change");
+    ASSERT(v == VALIDATOR_VERDICT_UNSUPPORTED_CLAIMS, "unsupported");
+    virp_chain_destroy(&st);
+    PASS();
+}
+
+/* The verifier failing is not the evidence failing, and is never a pass. */
+static void test_verdict_verifier_failure_is_its_own_outcome(void)
+{
+    TEST("#3 verifier failure: verifier_error / verifier_failed, not absent");
+    virp_chain_state_t st; ASSERT(open_chain(&st), "chain");
+    char h[65];
+    seed_execution(&st, "sw3", h);
+    ASSERT(judge(&st, "sw3", "state_read", h, 0, NULL) == VALIDATOR_VIOLATION_NONE, "healthy");
+
+    /* Make the evidence store unreadable underneath the validator. */
+    ASSERT(sqlite3_exec(st.db, "ALTER TABLE artifacts RENAME TO artifacts_gone",
+                        NULL, NULL, NULL) == SQLITE_OK, "break store");
+    const char *prose = "p";
+    char ph[65]; sha256_hex((const unsigned char *)prose, 1, ph);
+    char json[1024];
+    int n = snprintf(json, sizeof(json),
+        "{\"session_id\":\"turn-vf\",\"prose_hash\":\"%s\","
+        "\"tool_call_refs\":[\"%s\"],\"assertions\":[{\"device\":\"sw3\","
+        "\"claim_type\":\"state_read\",\"evidence_ref\":\"%s\"}]}", ph, h, h);
+    static validator_manifest_t m;
+    static validator_result_t r;
+    validator_violation_code_t rr;
+    ASSERT(validator_parse_manifest(json, (size_t)n, &m, &rr) == VIRP_OK, "parse");
+    ASSERT(validator_evaluate(&st, &m, prose, 1, &r) == VIRP_OK, "evaluate");
+    ASSERT(r.decision == VALIDATOR_DECISION_BLOCK, "block");
+    ASSERT(r.per_assertion[0].violation == VALIDATOR_VIOLATION_VERIFIER_ERROR, "verifier_error");
+    ASSERT(r.verdict == VALIDATOR_VERDICT_VERIFIER_FAILED, "verifier_failed");
+    ASSERT(sqlite3_exec(st.db, "ALTER TABLE artifacts_gone RENAME TO artifacts",
+                        NULL, NULL, NULL) == SQLITE_OK, "restore store");
+    virp_chain_destroy(&st);
+    PASS();
+}
+
+/* =========================================================================
+ * Capacity (review finding 4). The header advertised 1,024 assertions
+ * while the commit path serialised the decision into a fixed 8 KiB
+ * buffer: a 100-assertion turn evaluated and then failed to commit. Every
+ * count the parser accepts must make it through evaluate AND commit.
+ * ========================================================================= */
+
+/* Build and run a turn of n assertions through parse, evaluate and commit.
+ * Device names are the longest the parser accepts and every assertion is
+ * the widest canonical shape (config_change / block / two-digit code), so
+ * this is the worst case for every serialisation stage. */
+static virp_error_t run_turn_of(virp_chain_state_t *st, size_t n,
+                                validator_result_t *r)
+{
+    char dev[VALIDATOR_DEVICE_MAX];
+    memset(dev, 'd', sizeof(dev) - 1);
+    dev[sizeof(dev) - 1] = '\0';
+    const char *fake = "deadbeef00000000deadbeef00000000"
+                       "deadbeef00000000deadbeef00000000";
+    const char *prose = "capacity";
+    char ph[65]; sha256_hex((const unsigned char *)prose, strlen(prose), ph);
+
+    size_t cap = 512 + n * (sizeof(dev) + 128);
+    char *json = malloc(cap);
+    if (!json) return VIRP_ERR_NULL_PTR;
+    size_t off = (size_t)snprintf(json, cap,
+        "{\"session_id\":\"cap\",\"prose_hash\":\"%s\","
+        "\"tool_call_refs\":[\"%s\"],\"assertions\":[", ph, fake);
+    for (size_t i = 0; i < n; i++)
+        off += (size_t)snprintf(json + off, cap - off,
+            "%s{\"device\":\"%s\",\"claim_type\":\"config_change\","
+            "\"evidence_ref\":\"%s\"}", i ? "," : "", dev, fake);
+    off += (size_t)snprintf(json + off, cap - off, "]}");
+    virp_error_t e = validator_run_turn(st, json, off, prose, strlen(prose),
+                                        "cap-fallback", r);
+    free(json);
+    return e;
+}
+
+static int validation_rows(virp_chain_state_t *st)
+{
+    sqlite3_stmt *q = NULL;
+    int rows = -1;
+    if (sqlite3_prepare_v2(st->db, "SELECT COUNT(*) FROM chain_entries "
+            "WHERE artifact_type='validation'", -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW)
+        rows = sqlite3_column_int(q, 0);
+    sqlite3_finalize(q);
+    return rows;
+}
+
+static void test_capacity_every_accepted_count_commits(void)
+{
+    TEST("#4 capacity: 1, 100, 1023 and 1024 assertions evaluate AND commit");
+    virp_chain_state_t st; ASSERT(open_chain(&st), "chain");
+    static validator_result_t r;
+    static const size_t counts[] = { 0, 1, 100, VALIDATOR_MAX_ASSERTIONS - 1,
+                                     VALIDATOR_MAX_ASSERTIONS };
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        int before = validation_rows(&st);
+        virp_error_t e = run_turn_of(&st, counts[i], &r);
+        if (e != VIRP_OK) printf("\n      n=%zu -> %s\n", counts[i], virp_error_str(e));
+        ASSERT(e == VIRP_OK, "run_turn must succeed for an accepted count");
+        ASSERT(r.per_assertion_count == counts[i], "every assertion judged");
+        ASSERT(r.chain_sequence >= 0, "decision committed");
+        ASSERT(strlen(r.artifact_hash) == 64, "decision hashed");
+        ASSERT(validation_rows(&st) == before + 1, "exactly one decision row");
+        if (counts[i] > 0) {
+            ASSERT(r.decision == VALIDATOR_DECISION_BLOCK, "fabricated refs block");
+            /* (A 63-character device has no gate session that fits the
+             * stored session_id, so the reason is wrong-device rather
+             * than not-in-chain; either way it was judged.) */
+            ASSERT(r.per_assertion[counts[i] - 1].decision
+                   == VALIDATOR_DECISION_BLOCK, "last one judged too");
+        }
+    }
+    virp_chain_destroy(&st);
+    PASS();
+}
+
+static void test_capacity_oversized_is_one_clean_refusal(void)
+{
+    TEST("#4 capacity: over the limit is a single committed TOO_LARGE block");
+    virp_chain_state_t st; ASSERT(open_chain(&st), "chain");
+    static validator_result_t r;
+    int before = validation_rows(&st);
+    ASSERT(run_turn_of(&st, VALIDATOR_MAX_ASSERTIONS + 1, &r) == VIRP_OK, "run");
+    ASSERT(r.decision == VALIDATOR_DECISION_BLOCK, "block");
+    ASSERT(r.turn_violation == VALIDATOR_VIOLATION_MANIFEST_TOO_LARGE, "too large");
+    /* No assertion was judged and none is reported: nothing partial. */
+    ASSERT(r.per_assertion_count == 0, "no partial results");
+    ASSERT(validation_rows(&st) == before + 1, "exactly one decision row");
+    virp_chain_destroy(&st);
+    PASS();
+}
+
+/* =========================================================================
  * Main
  * ========================================================================= */
 
@@ -1200,6 +1446,15 @@ int main(void)
     test_exec_evidence_bad_signature_hmac_tier();
     test_exec_evidence_bad_signature_ed25519_tier();
     test_exec_evidence_survives_lookalike_flood();
+
+    printf("\n  -- verdict semantics v2 --\n");
+    test_verdict_empty_assertions_is_not_a_pass();
+    test_verdict_kind_and_result_must_fit_the_claim();
+    test_verdict_verifier_failure_is_its_own_outcome();
+
+    printf("\n  -- capacity --\n");
+    test_capacity_every_accepted_count_commits();
+    test_capacity_oversized_is_one_clean_refusal();
 
     printf("\n  -- issue #34: session names --\n");
     test_session_grammar();

@@ -64,7 +64,57 @@ static bool physical(const char *s) {
     return false;
 }
 static int op(virp_policy_action_t *a,const char *name,unsigned effect) {
-    snprintf(a->operation,sizeof(a->operation),"%s",name);a->effect=effect;return 0;
+    snprintf(a->operation,sizeof(a->operation),"%s",name);a->effect=effect;
+    a->tier=effect==0?VIRP_TIER_GREEN:effect==1?VIRP_TIER_YELLOW:VIRP_TIER_RED;return 0;
+}
+/* Canonical spelling of one physical port from its (case-folded) text. */
+static bool canon_port(const char *in,size_t n,char out[80]) {
+    char tmp[80];if(!n||n>=sizeof(tmp))return false;
+    memcpy(tmp,in,n);tmp[n]=0;
+    if(!physical(tmp))return false;
+    const char *prefix=!strncasecmp(tmp,"gigabitethernet",15)?"GigabitEthernet":"Ethernet";
+    snprintf(out,80,"%s%s",prefix,tmp+strlen(prefix));return true;
+}
+/*
+ * THE PORT TRANSACTION'S READS (review finding 2). The catalog admitted
+ * the forward change `interface PORT switchport mode access` and nothing
+ * else a workflow needs around it, so a change could be authorised on a
+ * port the same principal could neither inspect beforehand nor verify
+ * afterwards. Each read below is one exact form, on one physical port,
+ * with no options, filters or pipes:
+ *
+ *   port.config.read   show running-config interface PORT      (YELLOW:
+ *                      device configuration is a sensitive read)
+ *   port.read          show interfaces PORT switchport
+ *                      show mac address-table interface PORT
+ *                      show cdp neighbors PORT detail
+ *                      show lldp neighbors PORT detail
+ *   switch.read        show vlan brief / show etherchannel summary
+ *                      (resource `host`: they describe the whole switch)
+ */
+static int port_read(virp_policy_action_t *a,const char *s) {
+    static const struct { const char *prefix,*suffix,*operation;bool sensitive; } forms[]={
+        {"show running-config interface ","","port.config.read",true},
+        {"show interfaces "," switchport","port.read",false},
+        {"show mac address-table interface ","","port.read",false},
+        {"show cdp neighbors "," detail","port.read",false},
+        {"show lldp neighbors "," detail","port.read",false},
+    };
+    size_t len=strlen(s);
+    for(size_t i=0;i<sizeof(forms)/sizeof(forms[0]);i++) {
+        size_t pl=strlen(forms[i].prefix),sl=strlen(forms[i].suffix);
+        if(len<=pl+sl||strncmp(s,forms[i].prefix,pl)||strcmp(s+len-sl,forms[i].suffix))continue;
+        char port[80];
+        if(memchr(s+pl,' ',len-pl-sl)||!canon_port(s+pl,len-pl-sl,port))return -1;
+        char canonical[512];
+        snprintf(canonical,sizeof(canonical),"%s%s%s",forms[i].prefix,port,forms[i].suffix);
+        snprintf(a->command,sizeof(a->command),"%s",canonical);
+        snprintf(a->resource,sizeof(a->resource),"port:%s",port);
+        op(a,forms[i].operation,0);
+        if(forms[i].sensitive)a->tier=VIRP_TIER_YELLOW;
+        return 0;
+    }
+    return 1; /* not one of these forms */
 }
 int virp_policy_classify(virp_vendor_t v,const char *cmd,virp_policy_action_t *a) {
     if(!a)return -1;
@@ -101,6 +151,10 @@ int virp_policy_classify(virp_vendor_t v,const char *cmd,virp_policy_action_t *a
             if(!strcmp(verb,"start"))return op(a,"vm.start",1);
         }
     }
+    if(cisco) {
+        int r=port_read(a,s);if(r<=0)return r;
+        if(!strcmp(s,"show vlan brief")||!strcmp(s,"show etherchannel summary"))return op(a,"switch.read",0);
+    }
     if(cisco && !strncmp(s,"interface ",10)) {
         const char *end=strchr(s+10,' ');if(!end || end-s-10>=80)return -1;
         char port[80];memcpy(port,s+10,(size_t)(end-s-10));port[end-s-10]=0;
@@ -114,6 +168,12 @@ int virp_policy_classify(virp_vendor_t v,const char *cmd,virp_policy_action_t *a
         if(!strncmp(line,"description ",12) && line[12] && strlen(line+12)<=128)return op(a,"port.description",1);
         if(!strncmp(line,"switchport access vlan ",23)&&number(line+23,&a->vlan)&&a->vlan>=1&&a->vlan<=4094)return op(a,"port.vlan",1);
         if(!strcmp(line,"switchport mode access"))return op(a,"port.access",1);
+        /* RESTORATION of port.access: removes the access-mode line the
+         * forward change added. It is a mutation like any other, and is
+         * NOT a grantable operation: see virp_policy_check (authority is
+         * the forward grant's, no wider) and virp_policy_reserve (bound
+         * to an outstanding forward change in the journal). */
+        if(!strcmp(line,"no switchport mode")){a->restoration=true;return op(a,"port.access.undo",1);}
         /* DTP, trunk changes, interface creation and security weakening have
          * no executable representation in this catalog. */
     }
@@ -144,7 +204,16 @@ static bool device_id(const char *s) {
     for(int i=0;i<16;i++)if(!isdigit((unsigned char)s[i])&&(s[i]<'a'||s[i]>'f'))return false;
     return strcmp(s,"0000000000000000")!=0;
 }
-static const char *operations[]={"system.read","host.reboot","vm.read","vm.reboot","vm.delete","vm.start","port.description","port.vlan","port.access"};
+/* Grantable operations. "port.access.undo" is deliberately absent: a
+ * restoration is never granted by a rule of its own. */
+static const char *operations[]={"system.read","host.reboot","vm.read","vm.reboot","vm.delete","vm.start","port.description","port.vlan","port.access","port.read","port.config.read","switch.read"};
+/* Operations whose gate tier is GREEN: nothing sits below GREEN, so an
+ * approval requirement on one of these cannot be expressed and is refused
+ * at load rather than silently ignored. */
+static bool green_op(const char *s) { return !strcmp(s,"system.read")||!strcmp(s,"vm.read")||!strcmp(s,"port.read")||!strcmp(s,"switch.read"); }
+/* Every read operation, for the journal's "an uncertain READ does not
+ * quarantine mutation" rule. Keep in step with the catalog. */
+#define POLICY_READ_OPS "'system.read','vm.read','port.read','port.config.read','switch.read'"
 static bool valid_op(const char *s) { if(!s)return false;for(size_t i=0;i<sizeof(operations)/sizeof(operations[0]);i++)if(!strcmp(s,operations[i]))return true;return false; }
 static bool valid_reason(const char *s) { return s&&strlen(s)==8&&!strncmp(s,"BLACK-",6)&&s[6]>='0'&&s[6]<='1'&&s[7]>='0'&&s[7]<='9'&&atoi(s+6)>=1&&atoi(s+6)<=14; }
 virp_policy_t *virp_policy_parse(const char *json,sqlite3 *db) {
@@ -160,17 +229,23 @@ virp_policy_t *virp_policy_parse(const char *json,sqlite3 *db) {
     }
     cJSON_ArrayForEach(x,ps) {
         const char *profile=str(x,"profile");
-        if(!fields(x,"|uid||profile||expires||rules|")||!integer(x,"uid",1,UINT_MAX-1)||!integer(x,"expires",1,4102444800.0)||!profile||
+        if(!fields(x,"|uid||profile||expires||restore_expires||rules|")||!integer(x,"uid",1,UINT_MAX-1)||!integer(x,"expires",1,4102444800.0)||!profile||
            (strcmp(profile,"observe")&&strcmp(profile,"supervised")&&strcmp(profile,"autonomous")))goto bad;
+        /* Optional restoration window: an absolute time, not before
+         * `expires`, until which an outstanding change may still be put
+         * back after new work has stopped. Absent = no such window. */
+        if(get(x,"restore_expires")&&(!integer(x,"restore_expires",1,4102444800.0)||num(x,"restore_expires")<num(x,"expires")))goto bad;
         for(cJSON *y=x->next;y;y=y->next)if(cJSON_IsNumber(get(y,"uid"))&&num(y,"uid")==num(x,"uid"))goto bad;
         cJSON *rules=get(x,"rules"),*rule;
         if(!cJSON_IsArray(rules)||cJSON_GetArraySize(rules)>512)goto bad;
         cJSON_ArrayForEach(rule,rules) {
-            if(!fields(rule,"|device_id||host||port||vendor||operation||resource||vlan_min||vlan_max|")||!device_id(str(rule,"device_id"))||
+            if(!fields(rule,"|device_id||host||port||vendor||operation||resource||vlan_min||vlan_max||require_approval|")||!device_id(str(rule,"device_id"))||
                !ident(str(rule,"host"),256)||!integer(rule,"port",1,65535)||!integer(rule,"vendor",1,99)||!valid_op(str(rule,"operation"))||!ident(str(rule,"resource"),96))goto bad;
             if(!strcmp(str(rule,"operation"),"port.vlan")) {
                 if(!integer(rule,"vlan_min",1,4094)||!integer(rule,"vlan_max",1,4094)||num(rule,"vlan_min")>num(rule,"vlan_max"))goto bad;
             } else if(get(rule,"vlan_min")||get(rule,"vlan_max"))goto bad;
+            if(get(rule,"require_approval")&&(!cJSON_IsBool(get(rule,"require_approval"))||
+               (cJSON_IsTrue(get(rule,"require_approval"))&&green_op(str(rule,"operation")))))goto bad;
         }
     }
     cJSON *appenders=get(r,"trusted_appenders");
@@ -246,9 +321,22 @@ virp_policy_t *virp_policy_load(const char *path,const char *journal) {
         }
         /* Exclusive custody proves no other production dispatcher owns these
          * pending attempts. A prior process may have acted before crashing. */
-        if(sqlite3_exec(db,"UPDATE policy_attempts SET state='unknown' WHERE state='pending'",NULL,NULL,NULL)!=SQLITE_OK){virp_policy_close(p);return NULL;}
+        if(virp_policy_adopt_abandoned(p)){virp_policy_close(p);return NULL;}
     }
     return p;
+}
+/* A reservation still 'pending' when a dispatcher starts was left by a
+ * process that died mid-operation: the device may or may not have acted.
+ * It becomes UNKNOWN — never 'done', never retried — and, if it was a
+ * mutation, blocks further mutation until the owner reconciles it.
+ * virp_policy_load() calls this under exclusive journal custody. An
+ * embedder that restarts on an existing journal MUST call it too, and
+ * must itself guarantee no other dispatcher is using that journal. */
+int virp_policy_adopt_abandoned(virp_policy_t *p) {
+    if(!p)return -1;
+    pthread_mutex_lock(&p->lock);
+    int rc=sqlite3_exec(p->db,"UPDATE policy_attempts SET state='unknown' WHERE state='pending'",NULL,NULL,NULL)==SQLITE_OK?0:-1;
+    pthread_mutex_unlock(&p->lock);return rc;
 }
 void virp_policy_close(virp_policy_t *p) { if(!p)return;cJSON_Delete(p->root);if(p->owns_db)sqlite3_close(p->db);if(p->custody_fd>=0)close(p->custody_fd);pthread_mutex_destroy(&p->lock);free(p); }
 bool virp_policy_can_append(virp_policy_t *p,uid_t uid,const char *type) {
@@ -256,6 +344,19 @@ bool virp_policy_can_append(virp_policy_t *p,uid_t uid,const char *type) {
     cJSON *x;cJSON_ArrayForEach(x,get(p->root,"trusted_appenders"))
         if(num(x,"uid")==uid)return true;
     return false;
+}
+static bool rule_matches(cJSON *rule,const char *id,const virp_device_t *d,const char *operation,const char *resource) {
+    return !strcmp(id,str(rule,"device_id"))&&!strcmp(d->host,str(rule,"host"))&&d->port==num(rule,"port")&&d->vendor==num(rule,"vendor")&&
+           !strcmp(operation,str(rule,"operation"))&&!strcasecmp(resource,str(rule,"resource"));
+}
+static bool has_rule(cJSON *principal,const char *id,const virp_device_t *d,const char *operation,const char *resource) {
+    cJSON *rule;cJSON_ArrayForEach(rule,get(principal,"rules"))if(rule_matches(rule,id,d,operation,resource))return true;
+    return false;
+}
+/* Is this principal's grant live for this action at `now`? */
+static bool grant_live(cJSON *principal,const virp_policy_action_t *a,int64_t now) {
+    if(now<num(principal,"expires"))return true;
+    return a->restoration&&get(principal,"restore_expires")&&now<num(principal,"restore_expires");
 }
 int virp_policy_check(virp_policy_t *p,uid_t uid,const virp_device_t *d,const char *command,virp_policy_action_t *a,const char **why) {
     *why="BLACK-13";
@@ -267,14 +368,31 @@ int virp_policy_check(virp_policy_t *p,uid_t uid,const virp_device_t *d,const ch
     }
     cJSON_ArrayForEach(x,get(p->root,"principals")) {
         if(num(x,"uid")!=(int64_t)uid)continue;
-        if((int64_t)time(NULL)>=num(x,"expires"))return -1;
+        /* EXPIRY separates new work from restoration. Past `expires`
+         * nothing new is admitted. A restoration alone remains admissible
+         * until the owner-declared `restore_expires`, and only if the
+         * journal then shows a change of this principal's to restore. */
+        if(!grant_live(x,a,(int64_t)time(NULL)))return -1;
         const char *profile=str(x,"profile");
         if(!strcmp(profile,"observe")&&a->effect)return -1;
         a->ceiling=!strcmp(profile,"observe")?VIRP_TIER_GREEN:!strcmp(profile,"supervised")?VIRP_TIER_YELLOW:VIRP_TIER_RED;
+        /* A restoration's authority is the FORWARD grant's: same device,
+         * endpoint and resource, same approval requirement, and nothing
+         * a rule could widen. */
+        const char *grant_op=a->restoration?"port.access":a->operation;
         cJSON *rule;cJSON_ArrayForEach(rule,get(x,"rules")) {
-            if(strcmp(id,str(rule,"device_id"))||strcmp(d->host,str(rule,"host"))||d->port!=num(rule,"port")||d->vendor!=num(rule,"vendor")||
-               strcmp(a->operation,str(rule,"operation"))||strcasecmp(a->resource,str(rule,"resource")))continue;
+            if(!rule_matches(rule,id,d,grant_op,a->resource))continue;
             if(a->vlan&&(a->vlan<num(rule,"vlan_min")||a->vlan>num(rule,"vlan_max"))){*why="BLACK-09";return -1;}
+            /* PREFLIGHT. A change is admitted only to a principal that
+             * can also read what verifies it: the port's configuration
+             * and state, and the switch-wide tables. (Its restoration is
+             * authorised by construction, above.) */
+            if(!strcmp(a->operation,"port.access")&&
+               !(has_rule(x,id,d,"port.config.read",a->resource)&&has_rule(x,id,d,"port.read",a->resource)&&has_rule(x,id,d,"switch.read","host")))return -1;
+            /* The owner may require independent approval for a rule: the
+             * ceiling is then held one tier below the operation, so the
+             * gate files a proposal instead of executing. */
+            if(cJSON_IsTrue(get(rule,"require_approval"))&&a->ceiling>=a->tier)a->ceiling=(virp_trust_tier_t)(a->tier-1);
             *why=NULL;return 0;
         }
     }
@@ -291,7 +409,7 @@ int64_t virp_policy_reserve(virp_policy_t *p,const virp_policy_action_t *a,const
     int64_t now=(int64_t)time(NULL);bool expired=true;cJSON *x;
     struct timespec mono;
     if(clock_gettime(CLOCK_MONOTONIC,&mono) || now < p->start_wall + (mono.tv_sec-p->start_mono.tv_sec)-1){*why="BLACK-13";goto done;}
-    cJSON_ArrayForEach(x,get(p->root,"principals"))if(num(x,"uid")==a->uid&&now<num(x,"expires"))expired=false;
+    cJSON_ArrayForEach(x,get(p->root,"principals"))if(num(x,"uid")==a->uid&&grant_live(x,a,now))expired=false;
     if(expired||now<sqlite3_column_int64(st,3)){*why="BLACK-13";goto done;}
     if(sqlite3_column_int(st,0)){*why="BLACK-01";goto done;}
     if(sqlite3_column_int64(st,1)>=num(p->root,"max_calls")||
@@ -302,9 +420,26 @@ int64_t virp_policy_reserve(virp_policy_t *p,const virp_policy_action_t *a,const
      * allowance is greater than one. Unknown reads remain in the journal,
      * but cannot represent an uncertain mutation in this closed catalog. */
     if(a->effect) {
-        if(sqlite3_prepare_v2(p->db,"SELECT COUNT(*) FROM policy_attempts WHERE (state='unknown' AND operation NOT IN ('system.read','vm.read')) OR (state='pending' AND device_id=? AND (resource=? COLLATE NOCASE OR resource='host' OR ?='host'))",-1,&st,NULL)!=SQLITE_OK)goto done;
+        if(sqlite3_prepare_v2(p->db,"SELECT COUNT(*) FROM policy_attempts WHERE (state='unknown' AND operation NOT IN (" POLICY_READ_OPS ")) OR (state='pending' AND device_id=? AND (resource=? COLLATE NOCASE OR resource='host' OR ?='host'))",-1,&st,NULL)!=SQLITE_OK)goto done;
         sqlite3_bind_int64(st,1,(sqlite3_int64)a->device_id);sqlite3_bind_text(st,2,a->resource,-1,SQLITE_TRANSIENT);sqlite3_bind_text(st,3,a->resource,-1,SQLITE_TRANSIENT);
         if(sqlite3_step(st)!=SQLITE_ROW||sqlite3_column_int64(st,0)){*why="BLACK-14";goto done;}
+        sqlite3_finalize(st);st=NULL;
+    }
+    /* RESTORATION IS BOUND TO THE TRANSACTION. It is admitted only when
+     * the most recent settled change to this exact resource is a forward
+     * change made by this same principal and not yet restored. So it
+     * cannot precede a change, cannot repeat, cannot undo another
+     * principal's work, and is never a standing right to mutate. (An
+     * UNKNOWN forward was refused just above: it must be reconciled by
+     * the owner first, and a reconciled one may then be restored.)
+     * Inside the same transaction as the reservation, so two restorers
+     * cannot both pass. */
+    if(a->restoration) {
+        if(sqlite3_prepare_v2(p->db,"SELECT operation,uid FROM policy_attempts WHERE device_id=? AND resource=? COLLATE NOCASE AND operation IN ('port.access','port.access.undo') AND state IN ('done','reconciled') ORDER BY id DESC LIMIT 1",-1,&st,NULL)!=SQLITE_OK)goto done;
+        sqlite3_bind_int64(st,1,(sqlite3_int64)a->device_id);sqlite3_bind_text(st,2,a->resource,-1,SQLITE_TRANSIENT);
+        *why="BLACK-05";
+        if(sqlite3_step(st)!=SQLITE_ROW||strcmp((const char *)sqlite3_column_text(st,0),"port.access")||sqlite3_column_int64(st,1)!=(sqlite3_int64)a->uid)goto done;
+        *why="BLACK-10";
         sqlite3_finalize(st);st=NULL;
     }
     if(sqlite3_prepare_v2(p->db,"INSERT INTO policy_attempts(uid,device_id,operation,resource,command,policy_hash,state,created) VALUES(?,?,?,?,?,?,'pending',?)",-1,&st,NULL)!=SQLITE_OK)goto done;

@@ -123,6 +123,37 @@ class Violation(IntEnum):
     EVIDENCE_BAD_SIGNATURE = 13
     EVIDENCE_STALE = 14
     EVIDENCE_TIER = 15
+    # Verdict semantics v2.
+    EVIDENCE_KIND_MISMATCH = 16     # a read cited for a change, or reverse
+    EVIDENCE_COMMAND_FAILED = 17    # the command ran and the device failed it
+    NO_CLAIMS_CHECKED = 18          # turn-level WARN: manifest asserted nothing
+    VERIFIER_ERROR = 19             # the validator could not complete
+
+
+class Verdict:
+    """What a decision ESTABLISHED (verdict semantics version 2).
+
+    `Decision` says what to do with the prose; `Verdict` says what was
+    actually checked. No verdict is a statement that the prose is true:
+    the validator never reads prose beyond re-hashing it. EVIDENCE_BOUND,
+    the strongest, means only that every claim the manifest declared
+    cites an authenticated, fresh, successful execution record of the
+    appropriate kind on the claimed device.
+    """
+    INVALID_TURN = "invalid_turn"
+    NO_CLAIMS_CHECKED = "no_claims_checked"
+    EVIDENCE_BOUND = "evidence_bound"
+    UNEVIDENCED_CLAIMS = "unevidenced_claims"
+    UNSUPPORTED_CLAIMS = "unsupported_claims"
+    VERIFIER_FAILED = "verifier_failed"
+    # Client-side only, never sent by the daemon:
+    LEGACY_UNVERSIONED = "legacy_unversioned"   # pre-v2 daemon: no verdict
+    UNVERIFIED_RESPONSE = "unverified_response" # signature was not checked
+
+    KNOWN = (INVALID_TURN, NO_CLAIMS_CHECKED, EVIDENCE_BOUND,
+             UNEVIDENCED_CLAIMS, UNSUPPORTED_CLAIMS, VERIFIER_FAILED)
+
+SUPPORTED_VERDICT_VERSION = 2
 
 
 # -- Manifest construction helpers -----------------------------------------
@@ -235,20 +266,72 @@ class ValidationResult:
     per_assertion: list   # [(Decision, Violation), ...]
     signature_hex: str
     verified: bool        # True only if an HMAC-capable bridge was supplied
+    # Verdict semantics v2. `verdict` is what the DAEMON reported
+    # (Verdict.LEGACY_UNVERSIONED from a pre-v2 daemon). Use
+    # `effective_verdict` to decide anything: it also accounts for whether
+    # this response's signature was checked.
+    verdict: str = Verdict.LEGACY_UNVERSIONED
+    verdict_version: int = 0
+    claims_checked: int = 0
+    claims_bound: int = 0
+
+    @property
+    def effective_verdict(self) -> str:
+        """The verdict a consumer may act on.
+
+        A response whose signature was not verified establishes nothing,
+        whatever it says: an unavailable or failed verifier must never
+        read as a verified result.
+        """
+        if not self.verified:
+            return Verdict.UNVERIFIED_RESPONSE
+        return self.verdict
+
+    @property
+    def evidence_bound(self) -> bool:
+        """True only for a signature-checked EVIDENCE_BOUND verdict. This
+        is the ONLY condition under which a caller may describe the
+        turn's declared claims as backed by evidence — and it still says
+        nothing about prose the manifest did not declare."""
+        return self.effective_verdict == Verdict.EVIDENCE_BOUND
 
     def banner(self) -> Optional[str]:
-        """Return a short banner string for non-PASS decisions.
+        """Return a short banner string, or None when nothing needs saying.
 
-        Per the locked UX: non-PASS attaches a banner, never censors the
-        prose. BLOCK still returns only a banner here — the caller
-        decides whether to additionally withhold the prose.
+        None is returned ONLY for a signature-checked EVIDENCE_BOUND
+        verdict. Every other outcome is labelled, and the labels stay
+        distinct: unverified response, no claims checked, unevidenced
+        claims, verifier failure, and blocked.
         """
+        seq = f"(chain seq {self.chain_sequence})"
+        if self.decision != Decision.BLOCK and not self.verified:
+            return (
+                "[VIRP VALIDATOR UNVERIFIED] the validator's response "
+                f"signature was not checked; this text is not validated {seq}"
+            )
+        if self.verdict == Verdict.VERIFIER_FAILED:
+            return (
+                "[VIRP VALIDATOR ERROR] the validator could not complete "
+                f"its check; this is not a finding about the evidence {seq}"
+            )
+        if self.verdict == Verdict.NO_CLAIMS_CHECKED or (
+                self.turn_violation == Violation.NO_CLAIMS_CHECKED):
+            return (
+                "[VIRP VALIDATOR UNCHECKED] no device claims were declared, "
+                f"so none were checked; this text is not verified {seq}"
+            )
         if self.decision == Decision.PASS:
+            if self.verdict == Verdict.LEGACY_UNVERSIONED:
+                return (
+                    "[VIRP VALIDATOR LEGACY] decision from a daemon without "
+                    "verdict semantics v2; what it checked is unspecified "
+                    f"{seq}"
+                )
             return None
         if self.decision == Decision.WARN:
             return (
                 f"[VIRP VALIDATOR WARN] one or more claims lack evidence "
-                f"(chain seq {self.chain_sequence})"
+                f"{seq}"
             )
         reason = self.turn_violation.name
         if reason == "NONE":
@@ -286,6 +369,11 @@ class ExecutionReceipt:
     sequence: Optional[int]
     signature_hex: str
     verified: bool        # True only if a bridge verified the receipt
+    # Daemon-owned observation binding: True when the daemon committed
+    # the exact bytes of `observation` in a gate_frame record. Checked
+    # here against the bytes actually received.
+    observation_bound: bool = False
+    frame_sha256: Optional[str] = None
 
 
 def execute_with_receipt(device: str,
@@ -343,7 +431,15 @@ def execute_with_receipt(device: str,
     recorded = doc["recorded"]
     if recorded and doc.get("artifact_type") != "gate_execution":
         raise ValueError("execution receipt names a non-execution record")
+    obs = doc.get("observation") or {}
+    bound = obs.get("bound") is True
+    if bound and (obs.get("frame_sha256") != sha256_hex(observation)
+                  or obs.get("frame_len") != len(observation)):
+        # The daemon says it bound a frame, but not the one we were sent.
+        raise ValueError("execution receipt binds a different observation")
     return ExecutionReceipt(
+        observation_bound=bound,
+        frame_sha256=obs.get("frame_sha256") if bound else None,
         observation=observation,
         recorded=recorded,
         artifact_hash=doc.get("artifact_hash") if recorded else None,
@@ -424,7 +520,29 @@ def validate_turn(session_id: str,
             decision.get("decision"),
             "absent" if bridge is None else "present/failed", verified)
 
+    # Verdict semantics. A daemon that predates v2 sends none of these
+    # fields: that is LEGACY_UNVERSIONED, never silently treated as v2.
+    # A daemon that sends a NEWER version, or a verdict this client does
+    # not know, is refused rather than guessed at.
+    verdict = Verdict.LEGACY_UNVERSIONED
+    verdict_version = 0
+    if "verdict_version" in decision or "verdict" in decision:
+        verdict_version = int(decision.get("verdict_version", 0))
+        if verdict_version != SUPPORTED_VERDICT_VERSION:
+            raise ValueError(
+                f"unsupported validator verdict_version {verdict_version}; "
+                f"this client supports {SUPPORTED_VERDICT_VERSION}")
+        verdict = decision.get("verdict")
+        if verdict not in Verdict.KNOWN:
+            raise ValueError(f"unknown validator verdict {verdict!r}")
+        if decision.get("prose_verified") is not False:
+            raise ValueError("validator response must state prose_verified=false")
+
     return ValidationResult(
+        verdict=verdict,
+        verdict_version=verdict_version,
+        claims_checked=int(decision.get("claims_checked", len(per))),
+        claims_bound=int(decision.get("claims_bound", 0)),
         decision=Decision[decision["decision"].upper()],
         turn_violation=Violation(int(decision["turn_violation"])),
         chain_sequence=int(decision["chain_sequence"]),
@@ -441,8 +559,11 @@ def attach_banner(prose: str,
                   allow_blocked_prose: bool = False) -> str:
     """Apply the validator's decision to the outbound prose.
 
-    - PASS: prose returned unchanged, no banner.
-    - WARN: banner prepended, prose retained.
+    - Signature-checked EVIDENCE_BOUND: prose returned unchanged, no
+      banner. This is the only unbannered outcome.
+    - Any other non-BLOCK outcome (unverified response, no claims
+      checked, unevidenced claims, legacy daemon): banner prepended,
+      prose retained.
     - BLOCK: banner only. Prose is suppressed at the library level so
       that a caller who forgets to check result.decision still fails
       closed rather than leaking a fabrication.
@@ -461,6 +582,8 @@ def attach_banner(prose: str,
 __all__ = [
     "Decision",
     "Violation",
+    "Verdict",
+    "SUPPORTED_VERDICT_VERSION",
     "Assertion",
     "ValidationResult",
     "sha256_hex",

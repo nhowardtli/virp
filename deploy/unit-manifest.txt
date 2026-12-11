@@ -142,3 +142,9 @@ deploy/virp-onode-sean.dropin.conf /etc/systemd/system/virp-onode.service.d/53-s
 # against its tracked source — being deliberate is not the same as being
 # unmanaged.
 deploy/virp-onode-wazuh-lab.dropin.conf /etc/systemd/system/virp-onode.service.d/60-wazuh-lab.conf
+
+# ── v3 reference profile (opt-in; installed on no node by this tree) ──
+# Listed so that IF it is installed it is compared against its tracked
+# source. It overrides ExecStart, so it must be the ONLY such override in
+# force on a node: see the header of the file and docs/SUPPORTED-PROFILE.md.
+deploy/virp-onode-v3-profile.dropin.conf /etc/systemd/system/virp-onode.service.d/70-v3-profile.conf

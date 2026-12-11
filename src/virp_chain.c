@@ -1074,6 +1074,7 @@ bool virp_chain_type_is_daemon_reserved(const char *artifact_type)
         "gate_rejection",  /* src/virp_onode.c     (gate)     */
         "gate_execution",  /* src/virp_onode.c     (gate)     */
         "gate_intent",     /* src/virp_onode.c     (gate, pre-dispatch) */
+        "gate_frame",      /* src/virp_onode.c     (binds a returned frame) */
         "node_config",     /* src/virp_onode.c     (startup posture) */
         "validation",      /* src/virp_validator.c            */
     };

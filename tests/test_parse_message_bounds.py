@@ -31,6 +31,42 @@ def _make_header(length: int, version=1, msg_type=1, node_id=1,
     return hdr + b'\x00' * (VIRP_HEADER_SIZE - len(hdr))
 
 
+class TestWireVersion(unittest.TestCase):
+    """This API implements the LEGACY v1 profile only (56-byte header,
+    symmetric HMAC). A frame of any other wire version must be refused by
+    name — never laid over the v1 header and reported field by field."""
+
+    def test_v3_frame_is_refused_not_misparsed(self):
+        # A structurally plausible v3 execute frame: version 3, its own
+        # 88-byte header and an Ed25519 trailer. Under the v1 layout its
+        # bytes would be read as type/length/node_id of a different message.
+        v3 = struct.pack("!BBBBQQQ16sQ32sI", 3, 1, 1, 0, 260, 1, 1,
+                         b"s" * 16, 42, b"c" * 32, 12)
+        v3 += b"VIRP-XO1" + struct.pack("!BBH", 7, 1, 0) + b"\x00" * 32 + b"\x00" * 64
+        result = srv.parse_virp_message(v3)
+        self.assertIn("parse_error", result)
+        self.assertIn("unsupported wire version 3", result["parse_error"])
+        self.assertFalse(result["verified"])
+
+    def test_every_non_v1_version_is_refused(self):
+        payload = b"data"
+        for version in (0, 2, 3, 4, 255):
+            with self.subTest(version=version):
+                msg = _make_header(length=VIRP_HEADER_SIZE + len(payload),
+                                   version=version) + payload
+                result = srv.parse_virp_message(msg)
+                self.assertIn("parse_error", result)
+                self.assertIn("unsupported wire version", result["parse_error"])
+                self.assertFalse(result["verified"])
+
+    def test_v1_is_still_parsed(self):
+        payload = b"data"
+        msg = _make_header(length=VIRP_HEADER_SIZE + len(payload), version=1) + payload
+        result = srv.parse_virp_message(msg)
+        self.assertFalse(result.get("parse_error"))
+        self.assertFalse(result["verified"])     # no key loaded in this test
+
+
 class TestParseMessageBounds(unittest.TestCase):
 
     def test_truncated_message(self):

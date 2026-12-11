@@ -49,6 +49,10 @@ class NativePort:
    device_id=self.device_id,path=path,chain_session=self.chain_session,artifact_id=aid,recovery_dir=self.recovery_dir)
   receipt=self.ledger.verify(raw,self.chain_session,aid)
   if hashlib.sha256(raw).hexdigest()!=result['frame_sha256']:raise Refused('observed_frame_hash_mismatch')
+  # Two independent statements about one record must agree: the daemon's
+  # signed receipt, and what this process read from the chain itself.
+  bound=result.get('chain_entry')
+  if not isinstance(bound,dict) or bound.get('chain_entry_hash')!=receipt['chain_entry_hash'] or bound.get('session_id')!=receipt['session_id']:raise Refused('receipt_and_chain_disagree')
   record={'request':request,'request_started_ns':started,'artifact_id':aid,'chain_session':self.chain_session,
           'result':result,'verified_chain_receipt':receipt}
   durable_write(Path(str(path)+'.json'),canonical(record))

@@ -50,8 +50,31 @@ back its prose; the validator on CT 211 verifies the pointers.
 Every response turn emitted by the AI layer to a human must be
 accompanied by a manifest. There is no "trivial turn" exemption. A
 turn with zero device-state claims emits a manifest with
-`assertions: []`; an empty list is legal and evaluates to PASS
-provided the prose_hash matches.
+`assertions: []`. An empty list is legal, but it is **not a pass**
+(revised 2026-12-11, verdict semantics v2): nothing was asserted, so
+nothing was checked. It evaluates to WARN with
+`turn_violation = NO_CLAIMS_CHECKED` and
+`verdict = "no_claims_checked"`. Before v2 it came back `pass`, which a
+consumer could present as a verified turn when the prose had simply
+declared none of its claims.
+
+### 2a. What the validator guarantees, and what it does not
+
+The validator checks **evidence binding for declared claims**. It never
+reads prose beyond re-hashing it. Every response says so:
+`"guarantee": "evidence_binding_only"` and `"prose_verified": false`.
+
+- The strongest verdict, `evidence_bound`, means: every claim the
+  manifest declared cites an authenticated, fresh, successful execution
+  record of the appropriate kind on the claimed device.
+- It does **not** mean the prose is true, that the prose says what the
+  device output says, or that the prose makes no claims the manifest
+  left out. A manifest that under-declares is not detected here.
+- It does not mean the device was honest, or that the command's output
+  corresponds to the state the prose describes.
+
+Do not describe a validated turn as "verified" or "fact-checked". The
+accurate description is "its declared claims are bound to evidence".
 
 A turn with device-state claims but no manifest, or an unparseable
 manifest, **is not fail-open**. The validator will commit a BLOCK
@@ -69,7 +92,7 @@ prose is delivered without an entry in chain.db.
   "prose_hash":   "<64 lowercase hex chars, SHA-256 of the exact prose bytes>",
   "tool_call_refs": [
     "<64 lowercase hex char SHA-256 of an artifact this turn produced>",
-    // ... up to VALIDATOR_MAX_TOOL_CALL_REFS (64) entries
+    // ... up to VALIDATOR_MAX_TOOL_CALL_REFS (512) entries
   ],
   "assertions": [
     {
@@ -77,7 +100,7 @@ prose is delivered without an entry in chain.db.
       "claim_type":   "state_read" | "state_change" | "config_change",
       "evidence_ref": "<64-hex>" | null
     }
-    // ... up to VALIDATOR_MAX_ASSERTIONS (32) entries
+    // ... up to VALIDATOR_MAX_ASSERTIONS (1024) entries
   ]
 }
 ```
@@ -181,7 +204,7 @@ that fail-close to BLOCK:
 |-----------|---------------------------------------------|
 | Manifest missing (no `manifest` key, or empty) | `MANIFEST_MISSING` |
 | Manifest unparseable JSON | `MANIFEST_MALFORMED` |
-| Manifest exceeds 32 assertions or 64 tool_call_refs | `MANIFEST_TOO_LARGE` |
+| Manifest exceeds 1,024 assertions or 512 tool_call_refs | `MANIFEST_TOO_LARGE` |
 | Manifest structurally invalid (non-hex hash, non-string device, etc.) | `MANIFEST_MALFORMED` |
 | `SHA-256(prose) != prose_hash` | `PROSE_HASH_MISMATCH` |
 | claim_type not in the three legal strings | `UNKNOWN_CLAIM_TYPE` |
@@ -194,6 +217,16 @@ that fail-close to BLOCK:
 | the entry or its body does not authenticate | `EVIDENCE_BAD_SIGNATURE` (13) |
 | the execution is older than the freshness window, or dated in the future | `EVIDENCE_STALE` (14) |
 | the execution was classified above YELLOW | `EVIDENCE_TIER` (15) |
+| the execution is of the wrong kind for the claim: a read (GREEN) cited for `state_change`/`config_change`, or a change (YELLOW) cited for `state_read` | `EVIDENCE_KIND_MISMATCH` (16) |
+| the command ran and the device reported failure (`success` is not `true`) | `EVIDENCE_COMMAND_FAILED` (17) |
+| the validator could not complete its lookup (storage error) | `VERIFIER_ERROR` (19) |
+
+Codes 10–17 keep five different situations apart, and consumers must
+keep them apart too: evidence that is **missing** (1, 2, 4), of an
+**unsupported** kind (5, 10, 15, 16), **stale** (14), **contradictory**
+(17), or otherwise **insufficient or unauthentic** (11, 12, 13).
+`VERIFIER_ERROR` is none of these: it is the validator failing, and says
+nothing about the evidence.
 
 ### 5a. What an `evidence_ref` must resolve to (revised 2026-12-11, issue #31)
 
@@ -217,7 +250,10 @@ its own code:
    what the hash, HMAC and signature cover. Both must agree with the
    assertion.
 4. **It executed**: `executed` is `true` and `executed_reported` is `true`.
-5. **Its `classified_tier` is `GREEN` or `YELLOW`.**
+5. **Its `classified_tier` is `GREEN` or `YELLOW`**, and the kind fits
+   the claim: `state_read` needs a read (GREEN); `state_change` and
+   `config_change` need a change (YELLOW).
+5a. **It succeeded**: `success` is `true`.
 6. **It is fresh**: its chain timestamp is no more than
    `VALIDATOR_EVIDENCE_FRESHNESS_SEC` (300 s) before the validation, and
    not after it. The window is a compile-time constant; there is no
@@ -261,17 +297,57 @@ Consequences for the AI layer:
   resolved in its own device's session.
 - Validate promptly. Evidence from an execution more than five minutes
   old is refused; re-run the read.
-- The validator does not check that the *kind* of command can support the
-  claim (a read cited for a `config_change` still passes), and an approved
-  RED apply is not acceptable evidence under rule 5.
+- Kind is checked by gate tier only. The validator does not check that
+  the particular command is relevant to the particular claim (any
+  successful read on the device supports any `state_read` about it), and
+  an approved RED apply is not acceptable evidence under rule 5.
 
-WARN is reserved for exactly one case:
+WARN is reserved for two cases:
 
 | Condition | violation |
 |-----------|-----------|
-| `state_read` with `evidence_ref: null` | `NO_EVIDENCE_STATE_READ` |
+| `state_read` with `evidence_ref: null` | `NO_EVIDENCE_STATE_READ` (per assertion) |
+| `assertions: []` | `NO_CLAIMS_CHECKED` (turn) |
 
-This is the only soft outcome. Everything else is either PASS or BLOCK.
+Everything else is either PASS or BLOCK.
+
+### 5c. Verdicts (semantics version 2)
+
+`decision` says what to do; `verdict` says what was established.
+
+| `verdict` | `decision` | Meaning |
+|-----------|------------|---------|
+| `evidence_bound` | pass | every declared claim is bound to appropriate evidence (section 5a) |
+| `no_claims_checked` | warn | the manifest declared nothing; nothing was checked |
+| `unevidenced_claims` | warn | nothing refuted, but a `state_read` cited no evidence |
+| `unsupported_claims` | block | a claim's evidence is missing, wrong, stale, contradictory or insufficient |
+| `invalid_turn` | block | manifest missing/malformed/too large, or prose hash mismatch |
+| `verifier_failed` | block | the validator could not complete; not a finding about the evidence |
+
+**Compatibility.** The `decision`, `turn_violation` and `assertions`
+fields are unchanged in shape, so a pre-v2 client still parses a
+response. Two behaviours changed for it: an empty-assertion turn is now
+`warn` (was `pass`), and per-assertion codes 10–19 exist. A client must
+read `verdict_version` and refuse a version it does not implement;
+`api/validator` does, and treats a response with no `verdict_version` as
+`legacy_unversioned`, never as v2. The canonical decision record now
+starts with `"v":2` and includes the verdict, so v2 decision hashes are
+not comparable with earlier ones.
+
+**Unverified responses.** A decision whose observation signature the
+client did not check establishes nothing. `api/validator` reports it as
+`effective_verdict == "unverified_response"`, `evidence_bound` is false,
+and `attach_banner` labels the text `UNVERIFIED`. The only unlabelled
+outcome is a signature-checked `evidence_bound`.
+
+### 5d. Capacity
+
+Limits are defined together in `include/virp_validator.h`. In short: the
+whole request (prose + manifest) must fit the 131,072-byte request frame
+or it is refused with `VIRP_ERR_MESSAGE_TOO_LARGE` before parsing; up to
+1,024 assertions and 512 `tool_call_refs` are parsed; every parsed
+assertion is evaluated, committed and answered. A turn that is accepted
+is never partially processed.
 
 ---
 
@@ -282,6 +358,12 @@ VIRP_OBS_VALIDATION_DECISION = 0x10`) whose payload is UTF-8 JSON:
 
 ```json
 {
+  "verdict_version": 2,
+  "verdict": "evidence_bound",
+  "guarantee": "evidence_binding_only",
+  "prose_verified": false,
+  "claims_checked": 2,
+  "claims_bound": 1,
   "decision": "pass" | "warn" | "block",
   "turn_violation": 0,
   "chain_sequence": 42,

@@ -31,7 +31,7 @@ class PortPreparation:
    result=observed['result']
    capture=capture_after(raw=observed['raw'],public_key=self.read.public_key,session_id=bytes.fromhex(result['session_id']),
     node_id=self.read.node_id,device_id=self.read.device_id,command=cmd,after_sequence=-1,now_ns=self.now(),
-    ledger=self.read.ledger,chain_session=self.read.chain_session,artifact_id=observed['artifact_id'],not_before_ns=started,min_chain_sequence=-1)
+    ledger=self.read.ledger,chain_session=self.read.chain_session,artifact_id=observed['artifact_id'],not_before_ns=started,after_entry=None)
    outputs[name]=capture['output'];hashes.append(capture['frame_sha256'])
   if not 0<=self.now()-started<=30000000000:raise Refused('baseline_collection_stale')
   plan=preconditions(outputs,port,operation,protected_ports=self.protected)

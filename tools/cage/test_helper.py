@@ -1,7 +1,7 @@
-import base64, hashlib, pathlib, struct, tempfile, time, unittest
+import base64, hashlib, json, pathlib, struct, tempfile, time, unittest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from helper import decode, store, bind
+from helper import decode, decode_receipt, bind_receipt, bind
 
 class Contract(unittest.TestCase):
  def setUp(self):
@@ -36,39 +36,50 @@ class Contract(unittest.TestCase):
   b=self.frame()
   for x in (b'',b[:80],b[:-1],b+b'x'):
    with self.assertRaises(ValueError):self.check(x)
- def test_store_exact(self):
-  with tempfile.TemporaryDirectory() as td:
-   calls=[];b=self.frame();p=pathlib.Path(td)/'observation'
-   out=store(b,p,'session','id',lambda r:calls.append(r) or {'session_id':'session','chain_entry_hash':'a'*64,'sequence':0})
-   self.assertEqual(p.read_bytes(),b);self.assertEqual(base64.b64decode(calls[0]['artifact_content'][7:]),b)
-   self.assertEqual(calls[0]['artifact_hash'],hashlib.sha256(b).hexdigest())
+ def receipt(self, raw, seq=2, **obs):
+  o=dict(bound=True,artifact_type='gate_frame',frame_sha256=hashlib.sha256(raw).hexdigest(),frame_len=len(raw),
+         session_id='gate-enforce:dev',sequence=4,artifact_hash='b'*64,chain_entry_hash='c'*64);o.update(obs)
+  doc=dict(recorded=True,artifact_type='gate_execution',session_id='gate-enforce:dev',sequence=3,
+           artifact_hash='d'*64,chain_entry_hash='e'*64,observation=o)
+  body=json.dumps(doc).encode()
+  d=dict(version=3,channel=1,tier=1,reserved=0,node=256,timestamp=self.now,seq=seq,sid=self.sid,device=55,command=hashlib.sha256(self.command.encode()).digest())
+  p=b'VIRP-XR1'+body
+  b=struct.pack('!BBBBQQQ16sQ32sI',*[d[x] for x in ['version','channel','tier','reserved','node','timestamp','seq','sid','device','command']],len(p))+p+b'\0'*32
+  return b+self.key.sign(b)
+ def rcheck(self, b, **kw):
+  args=dict(public_key=self.pub,session_id=self.sid,node_id=256,device_id=55,command=self.command,after_sequence=1,now_ns=self.now);args.update(kw);return decode_receipt(b,**args)
+ def test_receipt_binds_exact_frame(self):
+  raw=self.frame();doc=self.rcheck(self.receipt(raw))
+  entry,execution=bind_receipt(raw,doc)
+  self.assertEqual(entry['artifact_type'],'gate_frame');self.assertEqual(entry['frame_sha256'],hashlib.sha256(raw).hexdigest())
+  self.assertEqual(execution['artifact_type'],'gate_execution');self.assertEqual(execution['chain_entry_hash'],'e'*64)
+ def test_receipt_for_a_different_frame_is_refused(self):
+  raw=self.frame();other=self.frame(body=b'something else')
+  with self.assertRaisesRegex(ValueError,'receipt_binds_different_frame'):bind_receipt(other,self.rcheck(self.receipt(raw)))
+  with self.assertRaisesRegex(ValueError,'receipt_binds_different_frame'):bind_receipt(raw,self.rcheck(self.receipt(raw,frame_len=len(raw)+1)))
+ def test_unbound_or_malformed_receipt_is_refused(self):
+  raw=self.frame()
+  with self.assertRaisesRegex(ValueError,'observation_not_bound_by_daemon'):bind_receipt(raw,self.rcheck(self.receipt(raw,bound=False)))
+  for bad in (dict(artifact_type='observation'),dict(session_id='turn-1'),dict(sequence=-1),dict(sequence='4'),dict(chain_entry_hash='zz'),dict(artifact_hash='b'*63)):
+   with self.subTest(bad=bad),self.assertRaisesRegex(ValueError,'invalid_receipt_entry'):bind_receipt(raw,self.rcheck(self.receipt(raw,**bad)))
+ def test_receipt_must_authenticate_and_be_bound_like_the_observation(self):
+  raw=self.frame();r=self.receipt(raw)
+  q=bytearray(r);q[100]^=1
+  with self.assertRaises(ValueError):self.rcheck(bytes(q))
+  with self.assertRaises(ValueError):self.rcheck(r,public_key=b'0'*32)
+  for kw in (dict(session_id=b'2'*16),dict(node_id=1),dict(device_id=1),dict(command='show clock')):
+   with self.subTest(kw=kw),self.assertRaises(ValueError):self.rcheck(r,**kw)
+  # A receipt must FOLLOW its observation in the session.
+  with self.assertRaisesRegex(ValueError,'sequence_reused'):self.rcheck(self.receipt(raw,seq=1))
+  # An observation frame is not a receipt, and a receipt is not an observation.
+  with self.assertRaisesRegex(ValueError,'not_an_execution_receipt'):self.rcheck(self.frame(seq=2))
+  with self.assertRaises(ValueError):self.check(r)
  def test_maximum_signed_frame_decode(self):
   frame=self.frame(body=b'x'*(65536-196))
   self.assertEqual(len(frame),65536)
   self.assertEqual(len(self.check(frame)['output']),65536-196)
   with self.assertRaisesRegex(ValueError,'oversized_v3_frame'):
    self.check(self.frame(body=b'x'*(65537-196)))
- def test_large_store_exact_and_bounded(self):
-  for size in (9659, 65536):
-   with tempfile.TemporaryDirectory() as td:
-    b=b'x'*size;calls=[];p=pathlib.Path(td)/'obs'
-    store(b,p,'session','id',lambda r:calls.append(r) or {'session_id':'session','chain_entry_hash':'a'*64,'sequence':0})
-    self.assertEqual(base64.b64decode(calls[0]['artifact_content'][7:]),b)
-    self.assertEqual(p.read_bytes(),b)
-  with tempfile.TemporaryDirectory() as td:
-   p=pathlib.Path(td)/'obs';b=b'x'*65537
-   with self.assertRaises(ValueError):store(b,p,'s','i',lambda r:self.fail('oversize append'))
-   self.assertEqual(p.read_bytes(),b)
- def test_store_failure_preserves_frame_no_retry(self):
-  with tempfile.TemporaryDirectory() as td:
-   p=pathlib.Path(td)/'obs';b=self.frame();calls=[]
-   def fail(r):calls.append(r);raise ValueError('store failed')
-   with self.assertRaises(ValueError):store(b,p,'session','id',fail)
-   self.assertEqual(p.read_bytes(),b);self.assertEqual(len(calls),1)
- def test_duplicate_storage_refused(self):
-  with tempfile.TemporaryDirectory() as td:
-   p=pathlib.Path(td)/'obs';p.write_bytes(b'prior')
-   with self.assertRaises(FileExistsError):store(self.frame(),p,'s','i',lambda r:self.fail('dispatch'))
 class Binding(unittest.TestCase):
  def test_bind_failure_stops_before_execute(self):
   class T:
@@ -86,9 +97,6 @@ class Binding(unittest.TestCase):
     assert r['action']=='session_hello'
     return {'client_nonce':'wrong'}
   with self.assertRaises(ValueError):bind(T(),'test')
- def test_append_ack_wrong_session(self):
-  with tempfile.TemporaryDirectory() as td:
-   with self.assertRaises(ValueError):store(b'frame',pathlib.Path(td)/'obs','expected','id',lambda r: {'session_id':'other','chain_entry_hash':'a'*64,'sequence':0})
 
 if __name__=='__main__':unittest.main()
 
