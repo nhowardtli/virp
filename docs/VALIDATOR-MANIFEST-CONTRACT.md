@@ -1,7 +1,7 @@
 # Validator Manifest Contract
 
 Author: Third Level IT
-Last revised: 2026-04-23
+Last revised: 2026-12-11 (session names, issue #34; evidence binding, issue #31)
 Status: locked — changes require re-review of `src/virp_validator.c`
 
 > **EXPERIMENTAL — NOT FOR PRODUCTION ENFORCEMENT (M2).** The Python
@@ -84,9 +84,18 @@ prose is delivered without an entry in chain.db.
 
 ### Field-by-field
 
-- **`session_id`** — the turn's session identifier, matching what the
-  O-Node uses for chain.db entries this turn. Must satisfy the token
-  regex; non-ASCII or punctuation beyond `._-` is rejected.
+- **`session_id`** — the session the turn's validation decision is
+  recorded under. Either a plain token (`[A-Za-z0-9._-]{1..63}`) or one
+  of the O-Node's own native session names, in base or as-stored form:
+  `gate-enforce:<device>`, `approval:<device>`, `gate-separator:<device>`,
+  `node-config:<NODEID>`, each optionally followed by `@<epoch>` where the
+  node runs a native audit epoch (revised 2026-12-11, issue #34). The
+  native grammar is not a second rule kept beside the daemon's: it is
+  `virp_chain_native_session_parse()`, which reads the same table every
+  producer builds its names from. A native name carrying an epoch that is
+  not the node's current one is `MANIFEST_MALFORMED` — the node cannot
+  write the decision there. `session_id` no longer decides where evidence
+  is looked for; see section 5a.
 
 - **`prose_hash`** — SHA-256 of the exact byte sequence the AI layer
   intends to emit to the user, *as UTF-8*. If the prose changes by
@@ -178,7 +187,54 @@ that fail-close to BLOCK:
 | claim_type not in the three legal strings | `UNKNOWN_CLAIM_TYPE` |
 | `state_change` or `config_change` with `evidence_ref: null` | `NO_EVIDENCE_STATE_CHANGE` |
 | `evidence_ref` not present in `tool_call_refs` | `EVIDENCE_NOT_IN_TURN` |
-| `evidence_ref` in `tool_call_refs` but not in chain.db for this session | `EVIDENCE_NOT_IN_CHAIN` |
+| `evidence_ref` in `tool_call_refs` but no chain entry commits to it | `EVIDENCE_NOT_IN_CHAIN` (4) |
+| `evidence_ref` is in the chain but is not a readable `gate_execution` record | `EVIDENCE_NOT_EXECUTION` (10) |
+| it is an execution record, but not on the asserted `device` | `EVIDENCE_WRONG_DEVICE` (11) |
+| the record does not say the command ran (`executed` false or unknown) | `EVIDENCE_NOT_EXECUTED` (12) |
+| the entry or its body does not authenticate | `EVIDENCE_BAD_SIGNATURE` (13) |
+| the execution is older than the freshness window, or dated in the future | `EVIDENCE_STALE` (14) |
+| the execution was classified above YELLOW | `EVIDENCE_TIER` (15) |
+
+### 5a. What an `evidence_ref` must resolve to (revised 2026-12-11, issue #31)
+
+Until this revision an `evidence_ref` passed if any entry in the
+manifest's session carried that hash. That accepted evidence the AI
+layer wrote itself (an unsigned `evidence_item` appended over the same
+socket), and evidence about a different device. An `evidence_ref` is now
+accepted only if it resolves to the gate's own record of an execution on
+the asserted device. Every one of these must hold, and each failure has
+its own code:
+
+1. **It is a `gate_execution` entry in the asserted device's own gate
+   session** — `gate-enforce:<device>`, as the node stores it. The type is
+   daemon-reserved: no socket client can append one.
+2. **It authenticates.** The entry hashes, its K_chain HMAC verifies, and
+   on a node with chain signing enabled its Ed25519 signature verifies
+   under that node's signing key. The retained body hashes to the entry's
+   commitment.
+3. **Its authenticated body names the asserted device.** The session name
+   is a routing label; the body's `device` is what the gate recorded and
+   what the hash, HMAC and signature cover. Both must agree with the
+   assertion.
+4. **It executed**: `executed` is `true` and `executed_reported` is `true`.
+5. **Its `classified_tier` is `GREEN` or `YELLOW`.**
+6. **It is fresh**: its chain timestamp is no more than
+   `VALIDATOR_EVIDENCE_FRESHNESS_SEC` (300 s) before the validation, and
+   not after it. The window is a compile-time constant; there is no
+   runtime setting.
+
+Consequences for the AI layer:
+
+- Cite the `artifact_hash` of the `gate_execution` record. A registered
+  `observation`, `evidence_item`, `fed_*` entry or `gate_intent` is not
+  accepted as evidence, signed or not.
+- One turn may cite executions on several devices; each assertion is
+  resolved in its own device's session.
+- Validate promptly. Evidence from an execution more than five minutes
+  old is refused; re-run the read.
+- The validator does not check that the *kind* of command can support the
+  claim (a read cited for a `config_change` still passes), and an approved
+  RED apply is not acceptable evidence under rule 5.
 
 WARN is reserved for exactly one case:
 

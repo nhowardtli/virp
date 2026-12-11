@@ -85,8 +85,35 @@ typedef enum {
     VALIDATOR_VIOLATION_PROSE_HASH_MISMATCH     = 6,  /* → BLOCK (turn) */
     VALIDATOR_VIOLATION_MANIFEST_MALFORMED      = 7,  /* → BLOCK (turn) */
     VALIDATOR_VIOLATION_MANIFEST_TOO_LARGE      = 8,  /* → BLOCK (turn) */
-    VALIDATOR_VIOLATION_MANIFEST_MISSING        = 9   /* → BLOCK (turn) */
+    VALIDATOR_VIOLATION_MANIFEST_MISSING        = 9,  /* → BLOCK (turn) */
+
+    /* Evidence binding (issue #31). evidence_ref is in the chain, but is
+     * not a usable record of an execution on the claimed device. One code
+     * per reason, so a BLOCK says which property failed. All → BLOCK. */
+    VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTION  = 10, /* not a gate_execution
+                                                       * record, or one with
+                                                       * no readable body   */
+    VALIDATOR_VIOLATION_EVIDENCE_WRONG_DEVICE   = 11, /* an execution, but
+                                                       * not on the claimed
+                                                       * device             */
+    VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTED   = 12, /* recorded, but the
+                                                       * command is not
+                                                       * known to have run  */
+    VALIDATOR_VIOLATION_EVIDENCE_BAD_SIGNATURE  = 13, /* entry or body does
+                                                       * not authenticate   */
+    VALIDATOR_VIOLATION_EVIDENCE_STALE          = 14, /* outside the
+                                                       * freshness window   */
+    VALIDATOR_VIOLATION_EVIDENCE_TIER           = 15  /* classified above
+                                                       * YELLOW             */
 } validator_violation_code_t;
+
+/*
+ * Freshness window for execution evidence, in seconds. An evidence_ref
+ * must resolve to an execution whose chain timestamp is no older than
+ * this and not in the future. Compile-time on purpose: a runtime knob is
+ * a way to relax it.
+ */
+#define VALIDATOR_EVIDENCE_FRESHNESS_SEC 300
 
 /* =========================================================================
  * Manifest — parsed form of the JSON sidecar
@@ -157,7 +184,10 @@ virp_error_t validator_parse_manifest(const char *json,
  *
  * Recomputes SHA-256(prose) and compares to manifest->prose_hash.
  * For each assertion: checks evidence presence rules, membership in
- * tool_call_refs, and existence in chain.db for manifest->session_id.
+ * tool_call_refs, and that evidence_ref resolves to an authenticated,
+ * executed, GREEN/YELLOW, fresh gate_execution record in the asserted
+ * device's own gate session (see the EVIDENCE_* violation codes).
+ * manifest->session_id does not decide where evidence is looked for.
  *
  * Does NOT write to chain.db. Use validator_commit_decision to persist.
  */
@@ -166,6 +196,20 @@ virp_error_t validator_evaluate(virp_chain_state_t *chain,
                                 const char *prose,
                                 size_t prose_len,
                                 validator_result_t *result);
+
+/*
+ * validator_evaluate() with the clock supplied by the caller: now_ns is
+ * wall-clock nanoseconds (CLOCK_REALTIME), the instant the freshness
+ * window is measured from. validator_evaluate() and validator_run_turn()
+ * always pass the real clock — nothing reachable from the socket can
+ * choose this value. It exists so the freshness rule can be tested.
+ */
+virp_error_t validator_evaluate_at(virp_chain_state_t *chain,
+                                   const validator_manifest_t *manifest,
+                                   const char *prose,
+                                   size_t prose_len,
+                                   uint64_t now_ns,
+                                   validator_result_t *result);
 
 /*
  * Commit the decision as artifact_type="validation" on chain.db for

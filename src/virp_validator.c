@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* =========================================================================
  * Internal helpers
@@ -54,6 +55,24 @@ static bool is_safe_token(const char *s, size_t max_len)
         if (!ok) return false;
     }
     return false; /* not NUL-terminated within max_len */
+}
+
+/*
+ * A manifest session_id is either a plain token (a session the AI layer
+ * named itself) or one of the daemon's own native session names, base or
+ * as-stored (issue #34). The native grammar is not restated here: it is
+ * virp_chain_native_session_parse(), which reads the same table every
+ * producer builds its names from, so a session the daemon can emit is a
+ * session this accepts — by construction rather than by keeping two
+ * character classes in step. Either way the result is free of quotes,
+ * backslashes and control bytes, which is what lets it be embedded in
+ * the canonical decision JSON unescaped.
+ */
+static bool is_session_id(const char *s)
+{
+    if (s == NULL) return false;
+    if (is_safe_token(s, VALIDATOR_SESSION_ID_MAX)) return true;
+    return virp_chain_native_session_parse(s, NULL);
 }
 
 static void sha256_hex(const unsigned char *data, size_t len, char out[VALIDATOR_HASH_HEX_LEN + 1])
@@ -108,6 +127,12 @@ const char *validator_violation_str(validator_violation_code_t v)
         case VALIDATOR_VIOLATION_MANIFEST_MALFORMED:       return "manifest_malformed";
         case VALIDATOR_VIOLATION_MANIFEST_TOO_LARGE:       return "manifest_too_large";
         case VALIDATOR_VIOLATION_MANIFEST_MISSING:         return "manifest_missing";
+        case VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTION:   return "evidence_not_execution";
+        case VALIDATOR_VIOLATION_EVIDENCE_WRONG_DEVICE:    return "evidence_wrong_device";
+        case VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTED:    return "evidence_not_executed";
+        case VALIDATOR_VIOLATION_EVIDENCE_BAD_SIGNATURE:   return "evidence_bad_signature";
+        case VALIDATOR_VIOLATION_EVIDENCE_STALE:           return "evidence_stale";
+        case VALIDATOR_VIOLATION_EVIDENCE_TIER:            return "evidence_tier";
     }
     return "unknown";
 }
@@ -219,7 +244,7 @@ virp_error_t validator_parse_manifest(const char *json,
     virp_error_t err = VIRP_OK;
 
     const cJSON *sid = cJSON_GetObjectItemCaseSensitive(root, "session_id");
-    if (!cJSON_IsString(sid) || !is_safe_token(sid->valuestring, VALIDATOR_SESSION_ID_MAX)) {
+    if (!cJSON_IsString(sid) || !is_session_id(sid->valuestring)) {
         *reason_out = VALIDATOR_VIOLATION_MANIFEST_MALFORMED;
         err = VIRP_ERR_INVALID_LENGTH;
         goto out;
@@ -283,38 +308,158 @@ static bool ref_in_turn(const validator_manifest_t *m, const char *hex)
     return false;
 }
 
-static virp_error_t ref_in_chain(virp_chain_state_t *chain,
-                                 const char *session_id,
-                                 const char *artifact_hash_hex,
-                                 bool *found)
+/*
+ * EVIDENCE BINDING (issue #31).
+ *
+ * An evidence_ref used to be accepted if ANY entry in the manifest's
+ * session carried that artifact_hash. Existence is not evidence: a socket
+ * client can append a hash-bound note of its own, and a real record about
+ * one device said nothing about another. An evidence_ref is now accepted
+ * only if it resolves to the gate's own record of an execution on the
+ * claimed device, and every property is checked on authenticated bytes:
+ *
+ *   WHERE     the entry is in the claimed device's gate-enforce session,
+ *             as this node stores it (epoch included);
+ *   WHAT      its type is gate_execution — a type the daemon reserves, so
+ *             no socket client can mint one;
+ *   AUTHENTIC the entry hashes, its K_chain HMAC verifies, on a signing
+ *             node its Ed25519 signature verifies, and the retained body
+ *             hashes to the entry's commitment;
+ *   WHO       the authenticated body names the claimed device. This, not
+ *             the session name, is the device binding: the session name
+ *             is a routing label, the body is what the gate recorded and
+ *             what the hash, HMAC and signature cover;
+ *   RAN       executed is true and the driver reported it;
+ *   TIER      classified GREEN or YELLOW;
+ *   WHEN      the entry's timestamp (inside the authenticated canonical
+ *             form) is within VALIDATOR_EVIDENCE_FRESHNESS_SEC of now.
+ *
+ * Each failure has its own violation code. Anything that cannot be
+ * determined — a database error, a truncated lookup, a missing key — is a
+ * BLOCK, never a pass.
+ */
+
+#define VALIDATOR_EVIDENCE_TYPE    "gate_execution"
+#define VALIDATOR_EVIDENCE_SCHEMA  "gate_execution/2"
+#define VALIDATOR_MAX_COMMITMENTS  16
+
+static validator_violation_code_t
+check_execution_body(const char *body, const validator_assertion_t *a)
 {
-    *found = false;
-    const char *sql =
-        "SELECT 1 FROM chain_entries "
-        "WHERE session_id = ? AND artifact_hash = ? LIMIT 1";
-    sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(chain->db, sql, -1, &stmt, NULL);
-    if (rc != SQLITE_OK) return VIRP_ERR_CHAIN_DB;
-
-    rc = sqlite3_bind_text(stmt, 1, session_id, -1, SQLITE_STATIC);
-    if (rc != SQLITE_OK) { sqlite3_finalize(stmt); return VIRP_ERR_CHAIN_DB; }
-    rc = sqlite3_bind_text(stmt, 2, artifact_hash_hex, -1, SQLITE_STATIC);
-    if (rc != SQLITE_OK) { sqlite3_finalize(stmt); return VIRP_ERR_CHAIN_DB; }
-
-    rc = sqlite3_step(stmt);
-    if (rc == SQLITE_ROW) {
-        *found = true;
-    } else if (rc != SQLITE_DONE) {
-        sqlite3_finalize(stmt);
-        return VIRP_ERR_CHAIN_DB;
+    cJSON *o = cJSON_Parse(body);
+    if (o == NULL || !cJSON_IsObject(o)) {
+        if (o) cJSON_Delete(o);
+        return VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTION;
     }
-    sqlite3_finalize(stmt);
-    return VIRP_OK;
+    validator_violation_code_t v = VALIDATOR_VIOLATION_NONE;
+
+    const cJSON *schema = cJSON_GetObjectItemCaseSensitive(o, "schema");
+    const cJSON *device = cJSON_GetObjectItemCaseSensitive(o, "device");
+    const cJSON *exec   = cJSON_GetObjectItemCaseSensitive(o, "executed");
+    const cJSON *rep    = cJSON_GetObjectItemCaseSensitive(o, "executed_reported");
+    const cJSON *tier   = cJSON_GetObjectItemCaseSensitive(o, "classified_tier");
+
+    if (!cJSON_IsString(schema) ||
+        strcmp(schema->valuestring, VALIDATOR_EVIDENCE_SCHEMA) != 0) {
+        v = VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTION;
+    } else if (!cJSON_IsString(device) ||
+               strcmp(device->valuestring, a->device) != 0) {
+        v = VALIDATOR_VIOLATION_EVIDENCE_WRONG_DEVICE;
+    } else if (!cJSON_IsTrue(exec) || !cJSON_IsTrue(rep)) {
+        /* Three-valued in the record: true, false (declared non-dispatch)
+         * or null (disposition unknown). Only a reported true counts. */
+        v = VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTED;
+    } else if (!cJSON_IsString(tier) ||
+               (strcmp(tier->valuestring, "GREEN") != 0 &&
+                strcmp(tier->valuestring, "YELLOW") != 0)) {
+        v = VALIDATOR_VIOLATION_EVIDENCE_TIER;
+    }
+    cJSON_Delete(o);
+    return v;
+}
+
+static validator_violation_code_t
+resolve_evidence(virp_chain_state_t *chain, const validator_manifest_t *m,
+                 const validator_assertion_t *a, uint64_t now_ns)
+{
+    /* The one session real evidence for this device can live in. */
+    char want[VALIDATOR_SESSION_ID_MAX];
+    if (virp_chain_native_session_stored_name(chain,
+            VIRP_NATIVE_SESSION_GATE_ENFORCE, a->device,
+            want, sizeof(want)) != VIRP_OK)
+        return VALIDATOR_VIOLATION_EVIDENCE_WRONG_DEVICE;
+
+    /* The device's own session is searched first and gate_execution
+     * records are reported first, so neither the record being looked for
+     * nor the fact that one exists on another device can be crowded out
+     * of the result by look-alike commitments elsewhere. (No socket
+     * client can add to the gate_execution count: the type is reserved.) */
+    const char *sessions[2] = { want, m->session_id };
+    virp_chain_ref_t refs[VALIDATOR_MAX_COMMITMENTS];
+    size_t n = 0;
+    bool truncated = false;
+    if (virp_chain_find_commitments(chain, a->evidence_ref,
+                                    VALIDATOR_EVIDENCE_TYPE, sessions, 2,
+                                    refs, VALIDATOR_MAX_COMMITMENTS,
+                                    &n, &truncated) != VIRP_OK)
+        return VALIDATOR_VIOLATION_EVIDENCE_NOT_IN_CHAIN;
+    if (n == 0)
+        return VALIDATOR_VIOLATION_EVIDENCE_NOT_IN_CHAIN;
+
+    const virp_chain_ref_t *hit = NULL;
+    bool execution_elsewhere = false;
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(refs[i].artifact_type, VALIDATOR_EVIDENCE_TYPE) != 0)
+            continue;
+        if (strcmp(refs[i].session_id, want) == 0) {
+            if (hit == NULL) hit = &refs[i];
+        } else {
+            execution_elsewhere = true;
+        }
+    }
+    if (hit == NULL)
+        return execution_elsewhere ? VALIDATOR_VIOLATION_EVIDENCE_WRONG_DEVICE
+                                   : VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTION;
+
+    virp_chain_entry_t entry;
+    char *body = NULL;
+    virp_chain_entry_auth_t auth = VIRP_CHAIN_ENTRY_MISSING;
+    if (virp_chain_authenticate_entry(chain, hit->session_id, hit->sequence,
+                                      &entry, &body, &auth) != VIRP_OK)
+        return VALIDATOR_VIOLATION_EVIDENCE_BAD_SIGNATURE;
+    if (auth == VIRP_CHAIN_ENTRY_BODY_ABSENT)
+        return VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTION;
+    if (auth != VIRP_CHAIN_ENTRY_AUTHENTIC || body == NULL) {
+        free(body);
+        return VALIDATOR_VIOLATION_EVIDENCE_BAD_SIGNATURE;
+    }
+    /* Re-check on the authenticated entry, not on the lookup row. */
+    if (strcmp(entry.artifact_type, VALIDATOR_EVIDENCE_TYPE) != 0 ||
+        strcmp(entry.session_id, want) != 0 ||
+        memcmp(entry.artifact_hash, a->evidence_ref,
+               VALIDATOR_HASH_HEX_LEN + 1) != 0) {
+        free(body);
+        return VALIDATOR_VIOLATION_EVIDENCE_BAD_SIGNATURE;
+    }
+
+    validator_violation_code_t v = check_execution_body(body, a);
+    free(body);
+    if (v != VALIDATOR_VIOLATION_NONE)
+        return v;
+
+    const uint64_t window_ns =
+        (uint64_t)VALIDATOR_EVIDENCE_FRESHNESS_SEC * 1000000000ULL;
+    if (entry.timestamp_ns > now_ns ||
+        now_ns - entry.timestamp_ns > window_ns)
+        return VALIDATOR_VIOLATION_EVIDENCE_STALE;
+
+    return VALIDATOR_VIOLATION_NONE;
 }
 
 static void evaluate_assertion(virp_chain_state_t *chain,
                                const validator_manifest_t *m,
                                const validator_assertion_t *a,
+                               uint64_t now_ns,
                                validator_assertion_result_t *r)
 {
     r->decision  = VALIDATOR_DECISION_PASS;
@@ -343,13 +488,18 @@ static void evaluate_assertion(virp_chain_state_t *chain,
         return;
     }
 
-    bool in_chain = false;
-    virp_error_t err = ref_in_chain(chain, m->session_id, a->evidence_ref, &in_chain);
-    if (err != VIRP_OK || !in_chain) {
+    validator_violation_code_t v = resolve_evidence(chain, m, a, now_ns);
+    if (v != VALIDATOR_VIOLATION_NONE) {
         r->decision  = VALIDATOR_DECISION_BLOCK;
-        r->violation = VALIDATOR_VIOLATION_EVIDENCE_NOT_IN_CHAIN;
-        return;
+        r->violation = v;
     }
+}
+
+static uint64_t wall_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
 virp_error_t validator_evaluate(virp_chain_state_t *chain,
@@ -357,6 +507,17 @@ virp_error_t validator_evaluate(virp_chain_state_t *chain,
                                 const char *prose,
                                 size_t prose_len,
                                 validator_result_t *result)
+{
+    return validator_evaluate_at(chain, manifest, prose, prose_len,
+                                 wall_now_ns(), result);
+}
+
+virp_error_t validator_evaluate_at(virp_chain_state_t *chain,
+                                   const validator_manifest_t *manifest,
+                                   const char *prose,
+                                   size_t prose_len,
+                                   uint64_t now_ns,
+                                   validator_result_t *result)
 {
     if (chain == NULL || manifest == NULL || result == NULL) return VIRP_ERR_NULL_PTR;
     if (prose == NULL && prose_len != 0) return VIRP_ERR_NULL_PTR;
@@ -378,7 +539,7 @@ virp_error_t validator_evaluate(virp_chain_state_t *chain,
     result->per_assertion_count = manifest->assertion_count;
     for (size_t i = 0; i < manifest->assertion_count; i++) {
         evaluate_assertion(chain, manifest, &manifest->assertions[i],
-                           &result->per_assertion[i]);
+                           now_ns, &result->per_assertion[i]);
         roll = decision_max(roll, result->per_assertion[i].decision);
     }
 
@@ -437,11 +598,31 @@ static int build_canonical_decision(const validator_manifest_t *m,
     return off;
 }
 
+/* Can this node record a decision under `sid`? A native session name
+ * carrying an epoch names a session only the node running THAT epoch
+ * writes; any other epoch (or an epoch on a node that has none) is a
+ * session this node cannot append to. */
+static bool session_writable(const virp_chain_state_t *chain, const char *sid)
+{
+    virp_native_session_parts_t parts;
+    if (!virp_chain_native_session_parse(sid, &parts))
+        return true;                    /* a plain token: caller's own */
+    if (parts.epoch[0] == '\0')
+        return true;                    /* base name: append scopes it */
+    return chain->native_epoch[0] != '\0' &&
+           strcmp(parts.epoch, chain->native_epoch) == 0;
+}
+
 virp_error_t validator_commit_decision(virp_chain_state_t *chain,
                                        const validator_manifest_t *manifest,
                                        validator_result_t *result)
 {
     if (chain == NULL || manifest == NULL || result == NULL) return VIRP_ERR_NULL_PTR;
+
+    /* Never strip a foreign epoch and write under our own: that would
+     * record the decision in a session the manifest did not name. */
+    if (!session_writable(chain, manifest->session_id))
+        return VIRP_ERR_INVALID_LENGTH;
 
     /* Canonical JSON buffer: big enough for MAX_ASSERTIONS plus preamble. */
     char canonical[8192];
@@ -454,9 +635,28 @@ virp_error_t validator_commit_decision(virp_chain_state_t *chain,
     (void)snprintf(artifact_id, sizeof(artifact_id),
                    "val-%.16s", result->artifact_hash);
 
+    /* A manifest may name a native session as stored ("...@<epoch>").
+     * The append path adds the epoch itself and refuses a name that
+     * already carries one, so hand it the base name; the check above
+     * established the epoch is this node's own. */
+    char commit_session[VALIDATOR_SESSION_ID_MAX];
+    (void)snprintf(commit_session, sizeof(commit_session), "%s",
+                   manifest->session_id);
+    {
+        virp_native_session_parts_t parts;
+        if (virp_chain_native_session_parse(manifest->session_id, &parts) &&
+            parts.epoch[0] != '\0') {
+            int w = virp_chain_native_session_name(parts.kind, parts.subject,
+                                                   commit_session,
+                                                   sizeof(commit_session));
+            if (w < 0 || (size_t)w >= sizeof(commit_session))
+                return VIRP_ERR_INVALID_LENGTH;
+        }
+    }
+
     virp_chain_entry_t entry;
     virp_error_t err = virp_chain_append(chain,
-                                         manifest->session_id,
+                                         commit_session,
                                          "validation",
                                          artifact_id,
                                          result->artifact_hash,
@@ -489,6 +689,14 @@ virp_error_t validator_run_turn(virp_chain_state_t *chain,
     validator_violation_code_t reason = VALIDATOR_VIOLATION_NONE;
     virp_error_t perr = validator_parse_manifest(manifest_json, manifest_json_len,
                                                   &manifest, &reason);
+    /* A well-formed name this node cannot write the decision to — a
+     * native session carrying an epoch that is not this node's current
+     * one — is refused here, as a malformed manifest, rather than left to
+     * fail at commit with no decision recorded at all. */
+    if (perr == VIRP_OK && !session_writable(chain, manifest.session_id)) {
+        reason = VALIDATOR_VIOLATION_MANIFEST_MALFORMED;
+        perr = VIRP_ERR_INVALID_LENGTH;
+    }
     if (perr != VIRP_OK) {
         memset(result, 0, sizeof(*result));
         result->chain_sequence  = -1;

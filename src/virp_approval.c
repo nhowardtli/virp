@@ -379,7 +379,8 @@ virp_error_t virp_approval_propose(const char *dir,
         snprintf(artifact_id, sizeof(artifact_id), "proposal:%s",
                  out->proposal_id);
         char chain_session[96];
-        snprintf(chain_session, sizeof(chain_session), "approval:%s", device);
+        virp_chain_native_session_name(VIRP_NATIVE_SESSION_APPROVAL, device,
+                                       chain_session, sizeof(chain_session));
         /* Entry + body in one transaction: a filed proposal always has
          * its body recoverable from the chain, and a body-store failure
          * fails the filing typed instead of stranding a commitment. */
@@ -805,8 +806,9 @@ virp_error_t virp_approval_submit(const char *dir,
         snprintf(artifact_id, sizeof(artifact_id), "approval:%s",
                  out->proposal_id);
         char chain_session[96];
-        snprintf(chain_session, sizeof(chain_session), "approval:%s",
-                 out->device);
+        virp_chain_native_session_name(VIRP_NATIVE_SESSION_APPROVAL,
+                                       out->device, chain_session,
+                                       sizeof(chain_session));
         /* Entry + body in one transaction — same rationale as the
          * proposal filing above. */
         virp_chain_entry_t ce;

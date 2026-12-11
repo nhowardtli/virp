@@ -660,6 +660,171 @@ bool virp_chain_from_n_temporally_ok(uint64_t first_signed_ns,
  */
 bool virp_chain_canonical_string_ok(const char *s);
 
+/* =========================================================================
+ * NATIVE SESSION NAMES — one table, used by every producer (issue #34)
+ *
+ * The daemon mints chain sessions of its own: "gate-enforce:<device>" for
+ * every gate verdict and execution, "approval:<device>" for the approval
+ * flow, "gate-separator:<device>" for ingress-separator refusals and
+ * "node-config:<NODEID>" for the startup configuration record. When a
+ * native audit epoch is set, the epoch-scoped kinds are stored as
+ * "<name>@<epoch>".
+ *
+ * Until this table existed each producer pasted its own "prefix:%s"
+ * literal, and a consumer that needed to recognise the result (the
+ * response validator's manifest session_id check) carried its own,
+ * different, idea of what a session name may contain — which is how a
+ * manifest citing a real execution came to be MANIFEST_MALFORMED.
+ *
+ * Producers now build names with virp_chain_native_session_name(); the
+ * append path decides epoch scoping from the same table; and consumers
+ * recognise names with virp_chain_native_session_parse(). Adding a kind
+ * here is the only way to add a native session, and doing so makes every
+ * consumer accept it. tests/test_validator_binding.c walks the table and
+ * a live daemon's chain to hold that property.
+ * ========================================================================= */
+
+typedef enum {
+    VIRP_NATIVE_SESSION_APPROVAL = 0,
+    VIRP_NATIVE_SESSION_GATE_ENFORCE,
+    VIRP_NATIVE_SESSION_GATE_SEPARATOR,
+    VIRP_NATIVE_SESSION_NODE_CONFIG,
+    VIRP_NATIVE_SESSION_KIND_COUNT
+} virp_native_session_kind_t;
+
+typedef struct {
+    virp_native_session_kind_t kind;
+    const char *prefix;         /* text before the ':'                     */
+    bool        epoch_scoped;   /* stored as "<name>@<epoch>" when set     */
+} virp_native_session_def_t;
+
+/* The definition for a kind, or NULL if kind is out of range. */
+const virp_native_session_def_t *
+virp_chain_native_session_def(virp_native_session_kind_t kind);
+
+/* The native audit epoch grammar: 1..16 ASCII letters, digits, hyphens. */
+#define VIRP_NATIVE_EPOCH_MAX 16
+bool virp_chain_native_epoch_ok(const char *epoch);
+
+/*
+ * Build the BASE name "<prefix>:<subject>" — what a producer hands to the
+ * append path, which adds the epoch itself. Same contract as the snprintf
+ * it replaces: returns the would-be length, or a negative value if kind
+ * is invalid or an argument is NULL.
+ */
+int virp_chain_native_session_name(virp_native_session_kind_t kind,
+                                   const char *subject,
+                                   char *out, size_t out_len);
+
+/*
+ * Build the name AS STORED by this chain handle: the base name, plus
+ * "@<epoch>" when the kind is epoch-scoped and the handle has a native
+ * epoch. This is the session a reader must query. Returns VIRP_OK, or
+ * VIRP_ERR_INVALID_LENGTH if the result does not fit out_len or the
+ * stored session_id field.
+ */
+virp_error_t virp_chain_native_session_stored_name(
+                                   const virp_chain_state_t *state,
+                                   virp_native_session_kind_t kind,
+                                   const char *subject,
+                                   char *out, size_t out_len);
+
+typedef struct {
+    virp_native_session_kind_t kind;
+    char subject[64];
+    char epoch[VIRP_NATIVE_EPOCH_MAX + 1];   /* "" when no epoch suffix */
+} virp_native_session_parts_t;
+
+/*
+ * Recognise a native session name, base or stored form. True iff `name`
+ * is "<prefix>:<subject>" for a kind in the table, with a non-empty
+ * subject that satisfies virp_chain_canonical_string_ok (the only rule
+ * the append path itself imposes), optionally followed by "@<epoch>" for
+ * an epoch-scoped kind, and the whole name fits the stored session_id
+ * field. parts may be NULL.
+ */
+bool virp_chain_native_session_parse(const char *name,
+                                     virp_native_session_parts_t *parts);
+
+/* =========================================================================
+ * EVIDENCE RESOLUTION (issue #31)
+ *
+ * The response validator must know WHAT an evidence_ref points at, not
+ * merely that some entry carries the hash. These two calls give it that
+ * without teaching it the canonical form or the key material.
+ * ========================================================================= */
+
+typedef struct {
+    char    session_id[64];
+    int64_t sequence;
+    char    artifact_type[16];
+} virp_chain_ref_t;
+
+/*
+ * Every chain entry that commits to artifact_hash, as (session, sequence,
+ * type) references, up to out_max. Two indexed lookups, never a table
+ * scan: entries whose body is retained are found in ANY session through
+ * the artifacts hash index; entries in the `sessions` the caller names
+ * are found whether or not a body was retained. A body-less entry in a
+ * session the caller did not name is therefore not reported — the caller
+ * must treat "not found" as "not usable", never as proof of absence
+ * chain-wide. *truncated is set when more than out_max matched.
+ *
+ * Order: the named sessions first, in the order given, then every other
+ * session; and within each, entries of `first_type` (may be NULL) before
+ * the rest. A caller looking for one type of record in one session
+ * therefore sees it even when out_max is exhausted by other commitments
+ * to the same hash.
+ */
+virp_error_t virp_chain_find_commitments(virp_chain_state_t *state,
+                                         const char *artifact_hash,
+                                         const char *first_type,
+                                         const char *const *sessions,
+                                         size_t n_sessions,
+                                         virp_chain_ref_t *out,
+                                         size_t out_max,
+                                         size_t *out_n,
+                                         bool *truncated);
+
+typedef enum {
+    VIRP_CHAIN_ENTRY_AUTHENTIC = 0,
+    VIRP_CHAIN_ENTRY_MISSING,        /* no such (session, sequence)          */
+    VIRP_CHAIN_ENTRY_HASH_MISMATCH,  /* canonical does not hash to the entry */
+    VIRP_CHAIN_ENTRY_HMAC_MISMATCH,  /* K_chain HMAC does not verify         */
+    VIRP_CHAIN_ENTRY_SIG_MISSING,    /* signing node, entry carries no sig   */
+    VIRP_CHAIN_ENTRY_SIG_INVALID,    /* wrong key_id or Ed25519 failed       */
+    VIRP_CHAIN_ENTRY_BODY_ABSENT,    /* no body retained to bind             */
+    VIRP_CHAIN_ENTRY_BODY_MISMATCH   /* retained body does not hash to
+                                      * artifact_hash                        */
+} virp_chain_entry_auth_t;
+
+/*
+ * Authenticate ONE entry and hand back the body it commits to.
+ *
+ * Checked, in order, every one fail-closed:
+ *   1. the entry exists;
+ *   2. its canonical form hashes to chain_entry_hash;
+ *   3. the K_chain HMAC verifies — and a handle with no K_chain cannot
+ *      authenticate anything (VIRP_ERR_KEY_NOT_LOADED);
+ *   4. on a handle with chain signing ENABLED, the entry carries an
+ *      Ed25519 signature under this node's own signing key and it
+ *      verifies. A signing node accepts no unsigned entry;
+ *   5. a body is retained and hashes to artifact_hash.
+ *
+ * This authenticates the entry itself. It does not walk the session's
+ * prev-hash linkage or the signed head; virp_chain_verify_session does.
+ *
+ * On VIRP_CHAIN_ENTRY_AUTHENTIC, *entry is populated and *body is a
+ * malloc'd NUL-terminated copy the caller frees. On any other status
+ * *body is NULL. Returns VIRP_OK whenever a status was determined.
+ */
+virp_error_t virp_chain_authenticate_entry(virp_chain_state_t *state,
+                                           const char *session_id,
+                                           int64_t sequence,
+                                           virp_chain_entry_t *entry,
+                                           char **body,
+                                           virp_chain_entry_auth_t *auth);
+
 /* Artifact commitments are exactly 32 bytes encoded as lowercase hex. */
 bool virp_chain_artifact_hash_ok(const char *s);
 

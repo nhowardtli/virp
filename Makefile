@@ -2300,7 +2300,8 @@ asan-test:
 	$(MAKE) CC=gcc CFLAGS="$(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer" \
 	        LDFLAGS="$(LDFLAGS) -fsanitize=address,undefined" $(TEST_SSH_IO) $(TEST_FG_SCRUB) $(TEST_CHAIN) \
 	        $(TEST_OBSKEY) $(TEST_OBS_ED25519) $(TEST_OBS_FORGE) $(TEST_OBS_NEG) \
-	        $(BUILD_DIR)/test_security_bounds $(BUILD_DIR)/test_security_handlers $(BUILD_DIR)/test_onode_security
+	        $(BUILD_DIR)/test_security_bounds $(BUILD_DIR)/test_security_handlers $(BUILD_DIR)/test_onode_security \
+	        $(TEST_VALIDATOR) $(BUILD_DIR)/test_validator_binding
 	@echo "=== Running tests under ASan+UBSan ==="
 	./$(TEST_BIN) 2>&1
 	./$(TEST_ONODE) 2>&1
@@ -2314,6 +2315,8 @@ asan-test:
 	./$(BUILD_DIR)/test_security_bounds 2>&1
 	./$(BUILD_DIR)/test_security_handlers 2>&1
 	./$(BUILD_DIR)/test_onode_security 2>&1
+	./$(TEST_VALIDATOR) 2>&1
+	./$(BUILD_DIR)/test_validator_binding 2>&1
 	@echo "=== ASan+UBSan test run complete ==="
 	# Leave no instrumented residue in the shared build/ tree. asan-test
 	# already clean-builds at the start, so the tree is disposable; a
@@ -2549,6 +2552,29 @@ $(BUILD_DIR)/test_onode_security: tests/test_onode_security.c tests/test_onode.c
 test-onode-security: $(BUILD_DIR)/test_onode_security
 	./$(BUILD_DIR)/test_onode_security
 all-tests: test-onode-security
+
+# validate_turn evidence binding (issues #34, #31). Drives a real
+# chain-enabled daemon over its socket: execute -> chain_append ->
+# validate_turn. Reuses the test_onode.c harness like test_onode_security.
+$(BUILD_DIR)/test_validator_binding: tests/test_validator_binding.c tests/test_onode.c $(BUILD_DIR)/virp_onode_prod_lib.o $(LIB)
+	$(CC) $(CFLAGS) $< $(BUILD_DIR)/virp_onode_prod_lib.o $(LIB) $(LDFLAGS) -ljson-c -o $@
+.PHONY: test-validator-binding
+test-validator-binding: $(BUILD_DIR)/test_validator_binding
+	./$(BUILD_DIR)/test_validator_binding
+all-tests: test-validator-binding
+
+# Session names are built from ONE table (virp_chain_native_session_name,
+# src/virp_chain.c) so that every consumer recognises what every producer
+# emits (issue #34). This refuses the pattern that caused the drift: a
+# source file formatting a "prefix:%s" literal straight into a session
+# variable. It is a lint on the known variable names, not a proof — the
+# live walk in test-validator-binding is what checks the daemon's actual
+# output.
+.PHONY: check-session-name-producers
+check-session-name-producers:
+	@echo "=== checking session names are built from the native session table ==="
+	@sh scripts/check-session-name-producers.sh
+all-tests: check-session-name-producers
 
 .PHONY: test-execute-v3
 test-execute-v3: build/libvirp.a

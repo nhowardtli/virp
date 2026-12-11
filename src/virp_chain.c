@@ -88,18 +88,134 @@ static virp_error_t chain_artifact_store_locked(virp_chain_state_t *state,
                                                 const char *artifact_hash,
                                                 const char *session_id);
 
-virp_error_t virp_chain_set_native_epoch(virp_chain_state_t *state,
-                                        const char *epoch)
+/* =========================================================================
+ * Native session names (issue #34) — see virp_chain.h
+ * ========================================================================= */
+
+static const virp_native_session_def_t NATIVE_SESSIONS[] = {
+    { VIRP_NATIVE_SESSION_APPROVAL,       "approval",       true  },
+    { VIRP_NATIVE_SESSION_GATE_ENFORCE,   "gate-enforce",   true  },
+    { VIRP_NATIVE_SESSION_GATE_SEPARATOR, "gate-separator", false },
+    { VIRP_NATIVE_SESSION_NODE_CONFIG,    "node-config",    true  },
+};
+
+const virp_native_session_def_t *
+virp_chain_native_session_def(virp_native_session_kind_t kind)
 {
-    if (!state || !epoch) return VIRP_ERR_NULL_PTR;
+    if ((int)kind < 0 || kind >= VIRP_NATIVE_SESSION_KIND_COUNT)
+        return NULL;
+    for (size_t i = 0; i < sizeof(NATIVE_SESSIONS) / sizeof(NATIVE_SESSIONS[0]); i++)
+        if (NATIVE_SESSIONS[i].kind == kind)
+            return &NATIVE_SESSIONS[i];
+    return NULL;
+}
+
+/* The definition whose "<prefix>:" starts `name`, or NULL. */
+static const virp_native_session_def_t *native_session_match(const char *name)
+{
+    if (!name) return NULL;
+    for (size_t i = 0; i < sizeof(NATIVE_SESSIONS) / sizeof(NATIVE_SESSIONS[0]); i++) {
+        size_t plen = strlen(NATIVE_SESSIONS[i].prefix);
+        if (strncmp(name, NATIVE_SESSIONS[i].prefix, plen) == 0 &&
+            name[plen] == ':')
+            return &NATIVE_SESSIONS[i];
+    }
+    return NULL;
+}
+
+static bool native_session_epoch_scoped(const char *name)
+{
+    const virp_native_session_def_t *d = native_session_match(name);
+    return d && d->epoch_scoped;
+}
+
+bool virp_chain_native_epoch_ok(const char *epoch)
+{
+    if (!epoch) return false;
     size_t n = strlen(epoch);
-    if (!n || n > 16) return VIRP_ERR_INVALID_LENGTH;
+    if (!n || n > VIRP_NATIVE_EPOCH_MAX) return false;
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)epoch[i];
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
               (c >= '0' && c <= '9') || c == '-'))
-            return VIRP_ERR_INVALID_LENGTH;
+            return false;
     }
+    return true;
+}
+
+int virp_chain_native_session_name(virp_native_session_kind_t kind,
+                                   const char *subject,
+                                   char *out, size_t out_len)
+{
+    const virp_native_session_def_t *d = virp_chain_native_session_def(kind);
+    if (!d || !subject || !out) return -1;
+    return snprintf(out, out_len, "%s:%s", d->prefix, subject);
+}
+
+virp_error_t virp_chain_native_session_stored_name(
+                                   const virp_chain_state_t *state,
+                                   virp_native_session_kind_t kind,
+                                   const char *subject,
+                                   char *out, size_t out_len)
+{
+    const virp_native_session_def_t *d = virp_chain_native_session_def(kind);
+    if (!state || !d || !subject || !out) return VIRP_ERR_NULL_PTR;
+    /* The stored session_id field is the binding limit, whatever the
+     * caller's buffer: a name that would be truncated on append names a
+     * different session than the one asked for. */
+    size_t cap = sizeof(((virp_chain_entry_t *)0)->session_id);
+    if (out_len < cap) cap = out_len;
+    int n;
+    if (d->epoch_scoped && state->native_epoch[0])
+        n = snprintf(out, out_len, "%s:%s@%s", d->prefix, subject,
+                     state->native_epoch);
+    else
+        n = snprintf(out, out_len, "%s:%s", d->prefix, subject);
+    if (n < 0 || (size_t)n >= cap) return VIRP_ERR_INVALID_LENGTH;
+    return VIRP_OK;
+}
+
+bool virp_chain_native_session_parse(const char *name,
+                                     virp_native_session_parts_t *parts)
+{
+    const virp_native_session_def_t *d = native_session_match(name);
+    if (!d) return false;
+    if (strlen(name) >= sizeof(((virp_chain_entry_t *)0)->session_id))
+        return false;
+    if (!virp_chain_canonical_string_ok(name)) return false;
+
+    const char *subject = name + strlen(d->prefix) + 1;
+    size_t subject_len = strlen(subject);
+    const char *epoch = "";
+
+    /* "@<epoch>" is a suffix only where the append path could have put
+     * one: an epoch-scoped kind, and a tail that is a well-formed epoch.
+     * Anything else after an '@' is part of the subject. */
+    if (d->epoch_scoped) {
+        const char *at = strrchr(subject, '@');
+        if (at && virp_chain_native_epoch_ok(at + 1)) {
+            epoch = at + 1;
+            subject_len = (size_t)(at - subject);
+        }
+    }
+    if (subject_len == 0) return false;
+
+    if (parts) {
+        memset(parts, 0, sizeof(*parts));
+        if (subject_len >= sizeof(parts->subject)) return false;
+        parts->kind = d->kind;
+        memcpy(parts->subject, subject, subject_len);
+        snprintf(parts->epoch, sizeof(parts->epoch), "%s", epoch);
+    }
+    return true;
+}
+
+virp_error_t virp_chain_set_native_epoch(virp_chain_state_t *state,
+                                        const char *epoch)
+{
+    if (!state || !epoch) return VIRP_ERR_NULL_PTR;
+    if (!virp_chain_native_epoch_ok(epoch)) return VIRP_ERR_INVALID_LENGTH;
+    size_t n = strlen(epoch);
     pthread_mutex_lock(&state->lock);
     virp_error_t rc = VIRP_ERR_INVALID_LENGTH;
     if (state->sign_enabled && !state->native_epoch[0]) {
@@ -2355,10 +2471,10 @@ static virp_error_t chain_append_locked(virp_chain_state_t *state,
         return VIRP_ERR_CHAIN_READONLY;
 
     char epoch_session[sizeof(entry->session_id)];
+    /* Which sessions are epoch-scoped is a property of the native
+     * session table, not of string literals repeated here (issue #34). */
     bool use_epoch = state->native_epoch[0] &&
-        (!strncmp(session_id, "approval:", 9) ||
-         !strncmp(session_id, "gate-enforce:", 13) ||
-         !strncmp(session_id, "node-config:", 12));
+                     native_session_epoch_scoped(session_id);
     if (use_epoch) {
         if (!state->sign_enabled || strchr(session_id, '@'))
             return VIRP_ERR_INVALID_LENGTH;
@@ -3772,4 +3888,240 @@ static virp_error_t chain_artifact_store_locked(virp_chain_state_t *state,
     }
 
     return VIRP_OK;
+}
+
+/* =========================================================================
+ * Evidence resolution (issue #31) — see virp_chain.h
+ * ========================================================================= */
+
+static void chain_ref_add(virp_chain_ref_t *out, size_t out_max, size_t *n,
+                          bool *truncated, const char *session,
+                          int64_t sequence, const char *type)
+{
+    for (size_t i = 0; i < *n; i++)
+        if (out[i].sequence == sequence &&
+            strcmp(out[i].session_id, session) == 0)
+            return;                                 /* already listed */
+    if (*n >= out_max) { *truncated = true; return; }
+    snprintf(out[*n].session_id, sizeof(out[*n].session_id), "%s", session);
+    out[*n].sequence = sequence;
+    snprintf(out[*n].artifact_type, sizeof(out[*n].artifact_type), "%s", type);
+    (*n)++;
+}
+
+/* Run one two-column-key lookup and collect (session, sequence, type). */
+static virp_error_t chain_find_run(virp_chain_state_t *state, const char *sql,
+                                   const char *first_type,
+                                   const char *k1, const char *k2,
+                                   virp_chain_ref_t *out, size_t out_max,
+                                   size_t *n, bool *truncated)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(state->db, sql, -1, &st, NULL) != SQLITE_OK)
+        return VIRP_ERR_CHAIN_DB;
+    /* ?1 is always the type to report first ("" sorts nothing first). */
+    sqlite3_bind_text(st, 1, first_type ? first_type : "", -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, k1, -1, SQLITE_TRANSIENT);
+    if (k2) sqlite3_bind_text(st, 3, k2, -1, SQLITE_TRANSIENT);
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const char *sess = (const char *)sqlite3_column_text(st, 0);
+        const char *type = (const char *)sqlite3_column_text(st, 2);
+        if (!sess || !type) continue;
+        chain_ref_add(out, out_max, n, truncated, sess,
+                      sqlite3_column_int64(st, 1), type);
+    }
+    sqlite3_finalize(st);
+    return (rc == SQLITE_DONE) ? VIRP_OK : VIRP_ERR_CHAIN_DB;
+}
+
+virp_error_t virp_chain_find_commitments(virp_chain_state_t *state,
+                                         const char *artifact_hash,
+                                         const char *first_type,
+                                         const char *const *sessions,
+                                         size_t n_sessions,
+                                         virp_chain_ref_t *out,
+                                         size_t out_max,
+                                         size_t *out_n,
+                                         bool *truncated)
+{
+    if (!state || !artifact_hash || !out || !out_n || !truncated)
+        return VIRP_ERR_NULL_PTR;
+    if (n_sessions && !sessions) return VIRP_ERR_NULL_PTR;
+    *out_n = 0;
+    *truncated = false;
+    if (!virp_chain_artifact_hash_ok(artifact_hash))
+        return VIRP_ERR_INVALID_LENGTH;
+
+    pthread_mutex_lock(&state->lock);
+    virp_error_t rc = VIRP_ERR_CHAIN_DB;
+    if (state->db) {
+        rc = VIRP_OK;
+        /* Named sessions FIRST, body or no body: whatever else matches,
+         * the sessions the caller cares about are reported in full before
+         * out_max can be reached by entries elsewhere. */
+        for (size_t i = 0; rc == VIRP_OK && i < n_sessions; i++) {
+            if (!sessions[i]) continue;
+            rc = chain_find_run(state,
+                "SELECT session_id, sequence, artifact_type "
+                "FROM chain_entries "
+                "WHERE session_id = ?2 AND artifact_hash = ?3 "
+                "ORDER BY (artifact_type = ?1) DESC, sequence",
+                first_type, sessions[i], artifact_hash,
+                out, out_max, out_n, truncated);
+        }
+        /* Then body-retaining entries in ANY session: artifacts
+         * (artifact_hash) is indexed, and so is chain_entries
+         * (artifact_id). */
+        if (rc == VIRP_OK)
+            rc = chain_find_run(state,
+                "SELECT e.session_id, e.sequence, e.artifact_type "
+                "FROM artifacts a JOIN chain_entries e "
+                "  ON e.artifact_id = a.artifact_id "
+                " AND e.artifact_hash = a.artifact_hash "
+                "WHERE a.artifact_hash = ?2 "
+                "ORDER BY (e.artifact_type = ?1) DESC, "
+                "         e.session_id, e.sequence",
+                first_type, artifact_hash, NULL,
+                out, out_max, out_n, truncated);
+    }
+    pthread_mutex_unlock(&state->lock);
+    return rc;
+}
+
+virp_error_t virp_chain_authenticate_entry(virp_chain_state_t *state,
+                                           const char *session_id,
+                                           int64_t sequence,
+                                           virp_chain_entry_t *entry,
+                                           char **body,
+                                           virp_chain_entry_auth_t *auth)
+{
+    if (!state || !session_id || !entry || !body || !auth)
+        return VIRP_ERR_NULL_PTR;
+    *body = NULL;
+    *auth = VIRP_CHAIN_ENTRY_MISSING;
+    memset(entry, 0, sizeof(*entry));
+
+    pthread_mutex_lock(&state->lock);
+    virp_error_t rc = VIRP_OK;
+    sqlite3_stmt *st = NULL;
+    char *found_body = NULL;
+
+    if (!state->db) { rc = VIRP_ERR_CHAIN_DB; goto done; }
+    /* No K_chain, no authentication. A keyless verifier handle can prove
+     * hash and linkage; it cannot prove this node wrote the entry. */
+    if (!state->have_chain_key) { rc = VIRP_ERR_KEY_NOT_LOADED; goto done; }
+
+    /* The writer's prepared SELECTs do not fetch the signature columns,
+     * so this reads them itself when the database has them. */
+    const char *sql = state->entry_sig_cols
+        ? "SELECT session_id, sequence, chain_entry_hash, previous_entry_hash, "
+          "  timestamp_ns, monotonic_ns, artifact_type, artifact_id, "
+          "  artifact_hash, artifact_hash_alg, artifact_schema_version, "
+          "  signer_node_id, signer_org_id, chain_hmac, "
+          "  chain_sig, chain_sig_key_id "
+          "FROM chain_entries WHERE session_id = ? AND sequence = ?"
+        : "SELECT session_id, sequence, chain_entry_hash, previous_entry_hash, "
+          "  timestamp_ns, monotonic_ns, artifact_type, artifact_id, "
+          "  artifact_hash, artifact_hash_alg, artifact_schema_version, "
+          "  signer_node_id, signer_org_id, chain_hmac "
+          "FROM chain_entries WHERE session_id = ? AND sequence = ?";
+    if (sqlite3_prepare_v2(state->db, sql, -1, &st, NULL) != SQLITE_OK) {
+        rc = VIRP_ERR_CHAIN_DB;
+        goto done;
+    }
+    sqlite3_bind_text(st, 1, session_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, sequence);
+    int step = sqlite3_step(st);
+    if (step == SQLITE_DONE) goto done;                 /* MISSING */
+    if (step != SQLITE_ROW) { rc = VIRP_ERR_CHAIN_DB; goto done; }
+
+    virp_chain_entry_t e;
+    read_entry_from_stmt(st, &e);
+    sqlite3_finalize(st);
+    st = NULL;
+
+    char canonical[2048];
+    int clen = build_canonical_json(&e, canonical, sizeof(canonical));
+    if (clen < 0 || (size_t)clen >= sizeof(canonical)) {
+        *auth = VIRP_CHAIN_ENTRY_HASH_MISMATCH;
+        goto done;
+    }
+    char computed[65];
+    sha256_hex(canonical, (size_t)clen, computed);
+    if (!hexdigest_eq(computed, e.chain_entry_hash)) {
+        *auth = VIRP_CHAIN_ENTRY_HASH_MISMATCH;
+        goto done;
+    }
+
+    char computed_hmac[65];
+    if (hmac_sha256_hex(state->chain_key.key.key, canonical, (size_t)clen,
+                        computed_hmac) != VIRP_OK ||
+        !hexdigest_eq(computed_hmac, e.chain_hmac)) {
+        *auth = VIRP_CHAIN_ENTRY_HMAC_MISMATCH;
+        goto done;
+    }
+
+    /* A signing node vouches only for entries signed under its own
+     * current key. The signature columns sit outside the canonical, so a
+     * stripped signature is indistinguishable from one never written —
+     * and is refused for exactly that reason. */
+    if (state->sign_enabled) {
+        if (e.chain_sig[0] == '\0') {
+            *auth = VIRP_CHAIN_ENTRY_SIG_MISSING;
+            goto done;
+        }
+        uint8_t sig[VIRP_CHAINSIGN_SIG_SIZE];
+        if (strcmp(e.chain_sig_key_id, state->sign_key.key_id_hex) != 0 ||
+            !virp_chainsign_sig_from_hex(e.chain_sig, sig) ||
+            !virp_chainsign_verify(state->sign_key.public_key,
+                                   VIRP_CHAINSIGN_TAG_ENTRY,
+                                   canonical, (size_t)clen, sig)) {
+            *auth = VIRP_CHAIN_ENTRY_SIG_INVALID;
+            goto done;
+        }
+    }
+
+    /* Body binding. Looked up by the artifacts table's real key so a body
+     * belonging to another commitment that shares an id cannot stand in. */
+    if (sqlite3_prepare_v2(state->db,
+            "SELECT artifact_content FROM artifacts "
+            "WHERE artifact_id = ? AND artifact_hash = ?",
+            -1, &st, NULL) != SQLITE_OK) {
+        rc = VIRP_ERR_CHAIN_DB;
+        goto done;
+    }
+    sqlite3_bind_text(st, 1, e.artifact_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, e.artifact_hash, -1, SQLITE_TRANSIENT);
+    step = sqlite3_step(st);
+    if (step != SQLITE_ROW && step != SQLITE_DONE) {
+        rc = VIRP_ERR_CHAIN_DB;
+        goto done;
+    }
+    const unsigned char *b = (step == SQLITE_ROW)
+                             ? sqlite3_column_text(st, 0) : NULL;
+    if (!b || b[0] == '\0') {
+        *auth = VIRP_CHAIN_ENTRY_BODY_ABSENT;
+        goto done;
+    }
+    char digest[65];
+    if (virp_chain_artifact_digest((const char *)b, digest) != VIRP_OK ||
+        !hexdigest_eq(digest, e.artifact_hash)) {
+        *auth = VIRP_CHAIN_ENTRY_BODY_MISMATCH;
+        goto done;
+    }
+    size_t blen = strlen((const char *)b) + 1;
+    found_body = malloc(blen);
+    if (!found_body) { rc = VIRP_ERR_CHAIN_DB; goto done; }
+    memcpy(found_body, b, blen);
+
+    *entry = e;
+    *body = found_body;
+    *auth = VIRP_CHAIN_ENTRY_AUTHENTIC;
+
+done:
+    if (st) sqlite3_finalize(st);
+    pthread_mutex_unlock(&state->lock);
+    return rc;
 }

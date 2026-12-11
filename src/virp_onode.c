@@ -1062,7 +1062,8 @@ static virp_error_t approval_emit_outcome(onode_state_t *state,
     char artifact_id[64];
     snprintf(artifact_id, sizeof(artifact_id), "outcome:%s", proposal_id);
     char chain_session[96];
-    snprintf(chain_session, sizeof(chain_session), "approval:%s", device_name);
+    virp_chain_native_session_name(VIRP_NATIVE_SESSION_APPROVAL, device_name,
+                                   chain_session, sizeof(chain_session));
 
 #ifdef VIRP_FAULT_INJECT
     /* LAB-ONLY (item 6): inject a closer-append failure after execution. */
@@ -1190,8 +1191,9 @@ static virp_error_t gate_emit_execution(onode_state_t *state,
      * refusals interleave under one continuous prev-hash linkage and a
      * reader sees the whole gate story in sequence order. */
     char session_id[96];
-    snprintf(session_id, sizeof(session_id),
-             "gate-enforce:%s", device_name);
+    virp_chain_native_session_name(VIRP_NATIVE_SESSION_GATE_ENFORCE,
+                                   device_name, session_id,
+                                   sizeof(session_id));
 
     /* The commitment to the response body. Computed over the captured
      * bytes with the codebase's existing digest helper — the same one the
@@ -1451,8 +1453,9 @@ static virp_error_t gate_emit_intent(onode_state_t *state,
     }
 
     char session_id[96];
-    snprintf(session_id, sizeof(session_id),
-             "gate-enforce:%s", device_name);
+    virp_chain_native_session_name(VIRP_NATIVE_SESSION_GATE_ENFORCE,
+                                   device_name, session_id,
+                                   sizeof(session_id));
 
     char sess_hex[33] = "";
     if (obs_version == 2 || execute_wrapping_v3)
@@ -1637,8 +1640,10 @@ static virp_error_t onode_emit_node_config(onode_state_t *state)
     }
 
     char session_id[96];
-    snprintf(session_id, sizeof(session_id), "node-config:%08X",
-             state->node_id);
+    char node_hex[9];
+    snprintf(node_hex, sizeof(node_hex), "%08X", state->node_id);
+    virp_chain_native_session_name(VIRP_NATIVE_SESSION_NODE_CONFIG, node_hex,
+                                   session_id, sizeof(session_id));
     char artifact_hash[65];
     gate_sha256_hex(body, strlen(body), artifact_hash);
     char artifact_id[64];
@@ -1992,8 +1997,9 @@ static void separator_refuse_chain(onode_state_t *state,
         return;
 
     char session_id[96];
-    snprintf(session_id, sizeof(session_id), "gate-separator:%s",
-             device_name);
+    virp_chain_native_session_name(VIRP_NATIVE_SESSION_GATE_SEPARATOR,
+                                   device_name, session_id,
+                                   sizeof(session_id));
 
     /* cJSON does the escaping: `command` is attacker-controlled and by
      * definition contains bytes we refused, so it must never be pasted
@@ -2177,8 +2183,9 @@ static virp_error_t gate_refuse_obs(onode_state_t *state,
          * the observation/chain agreement above.
          */
         char session_id[96];
-        snprintf(session_id, sizeof(session_id),
-                 "gate-enforce:%s", device_name);
+        virp_chain_native_session_name(VIRP_NATIVE_SESSION_GATE_ENFORCE,
+                                       device_name, session_id,
+                                       sizeof(session_id));
 
         const char *matched = drv->route_reason
                             ? drv->route_reason(command) : NULL;
@@ -2409,7 +2416,8 @@ static virp_error_t replay_refusal_record(onode_state_t *state,
     char *body = cJSON_PrintUnformatted(o); cJSON_Delete(o);
     if (!body) return VIRP_ERR_BUFFER_TOO_SMALL;
     gate_sha256_hex(body, strlen(body), hash);
-    snprintf(session, sizeof(session), "gate-enforce:%s", device);
+    virp_chain_native_session_name(VIRP_NATIVE_SESSION_GATE_ENFORCE, device,
+                                   session, sizeof(session));
     snprintf(artifact, sizeof(artifact), "replay:%s:%u", proposal_id, onode_next_seq(state));
     virp_chain_entry_t ce;
     err = virp_chain_append_with_artifact(&state->chain, session,
