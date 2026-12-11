@@ -264,6 +264,19 @@ virp_policy_t *virp_policy_parse(const char *json,sqlite3 *db) {
     if(sqlite3_prepare_v2(db,"SELECT version,stopped,calls,disruptive,last_time FROM policy_control WHERE id=1",-1,&st,NULL)!=SQLITE_OK)goto bad;
     bool schema=sqlite3_step(st)==SQLITE_ROW&&sqlite3_column_int(st,0)==1;
     sqlite3_finalize(st);if(!schema)goto bad;
+    /* Additive journal columns (2026-12-11): `outcome` and `port_mode`.
+     * A journal created before them gains both here, NULL on every old
+     * row — and NULL never makes a restoration admissible. Nullable and
+     * unnamed by the previous binary's statements, so a rollback to it
+     * still opens this journal. */
+    if(sqlite3_prepare_v2(db,"SELECT outcome,port_mode FROM policy_attempts LIMIT 0",-1,&st,NULL)!=SQLITE_OK) {
+        if(sqlite3_exec(db,"BEGIN IMMEDIATE;"
+            "ALTER TABLE policy_attempts ADD COLUMN outcome TEXT CHECK(outcome IS NULL OR outcome IN('accepted','rejected','not_sent'));"
+            "ALTER TABLE policy_attempts ADD COLUMN port_mode TEXT CHECK(port_mode IS NULL OR port_mode IN('default','access','trunk','other'));"
+            "COMMIT",NULL,NULL,NULL)!=SQLITE_OK){sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);goto bad;}
+        if(sqlite3_prepare_v2(db,"SELECT outcome,port_mode FROM policy_attempts LIMIT 0",-1,&st,NULL)!=SQLITE_OK)goto bad;
+    }
+    sqlite3_finalize(st);
     virp_policy_t *p=calloc(1,sizeof(*p));if(!p)goto bad;
     p->root=r;p->db=db;p->custody_fd=-1;p->start_wall=time(NULL);
     clock_gettime(CLOCK_MONOTONIC,&p->start_mono);pthread_mutex_init(&p->lock,NULL);
@@ -425,27 +438,65 @@ int64_t virp_policy_reserve(virp_policy_t *p,const virp_policy_action_t *a,const
         if(sqlite3_step(st)!=SQLITE_ROW||sqlite3_column_int64(st,0)){*why="BLACK-14";goto done;}
         sqlite3_finalize(st);st=NULL;
     }
-    /* RESTORATION IS BOUND TO THE TRANSACTION. It is admitted only when
-     * the most recent settled change to this exact resource is a forward
-     * change made by this same principal and not yet restored. So it
-     * cannot precede a change, cannot repeat, cannot undo another
-     * principal's work, and is never a standing right to mutate. (An
-     * UNKNOWN forward was refused just above: it must be reconciled by
-     * the owner first, and a reconciled one may then be restored.)
-     * Inside the same transaction as the reservation, so two restorers
-     * cannot both pass. */
-    if(a->restoration) {
-        if(sqlite3_prepare_v2(p->db,"SELECT operation,uid FROM policy_attempts WHERE device_id=? AND resource=? COLLATE NOCASE AND operation IN ('port.access','port.access.undo') AND state IN ('done','reconciled') ORDER BY id DESC LIMIT 1",-1,&st,NULL)!=SQLITE_OK)goto done;
+    /* RESTORATION IS BOUND TO THE TRANSACTION, AND TO THE PORT'S RECORDED
+     * PRIOR STATE.
+     *
+     * `last` is the most recent settled forward/undo on this exact port
+     * that the DEVICE ACCEPTED. A forward the device rejected or that was
+     * never sent changed nothing and is not something to restore; a row
+     * with no recorded outcome (UNKNOWN reconciled without one, or written
+     * before the journal recorded outcomes) is not one either.
+     *
+     * A restoration is admitted only when `last` is a forward by this
+     * same principal, not yet restored, whose bound prior mode is
+     * `default` — the one prior state `no switchport mode` returns a port
+     * to. So it cannot precede a change, cannot repeat, cannot undo
+     * another principal's work, and cannot take a port anywhere other
+     * than where the journal says it was:
+     *   prior access           nothing was changed       BLACK-05
+     *   prior trunk / other    not expressible here      BLACK-13
+     *   prior not captured     unknown where to return   BLACK-13
+     * (An UNKNOWN forward was refused just above: the owner reconciles it
+     * first, stating the outcome.) Inside the reservation's transaction,
+     * so two restorers cannot both pass. */
+    char prior[16]="";bool have_prior=false;
+    if(a->restoration||!strcmp(a->operation,"port.access")) {
+        if(sqlite3_prepare_v2(p->db,"SELECT operation,uid,port_mode FROM policy_attempts WHERE device_id=? AND resource=? COLLATE NOCASE AND operation IN ('port.access','port.access.undo') AND state IN ('done','reconciled') AND outcome='accepted' ORDER BY id DESC LIMIT 1",-1,&st,NULL)!=SQLITE_OK)goto done;
         sqlite3_bind_int64(st,1,(sqlite3_int64)a->device_id);sqlite3_bind_text(st,2,a->resource,-1,SQLITE_TRANSIENT);
-        *why="BLACK-05";
-        if(sqlite3_step(st)!=SQLITE_ROW||strcmp((const char *)sqlite3_column_text(st,0),"port.access")||sqlite3_column_int64(st,1)!=(sqlite3_int64)a->uid)goto done;
-        *why="BLACK-10";
+        int rc=sqlite3_step(st);
+        if(rc!=SQLITE_ROW&&rc!=SQLITE_DONE)goto done;
+        bool own_forward=rc==SQLITE_ROW&&!strcmp((const char *)sqlite3_column_text(st,0),"port.access")&&sqlite3_column_int64(st,1)==(sqlite3_int64)a->uid;
+        if(own_forward&&sqlite3_column_type(st,2)==SQLITE_TEXT){snprintf(prior,sizeof(prior),"%s",(const char *)sqlite3_column_text(st,2));have_prior=true;}
         sqlite3_finalize(st);st=NULL;
+        if(a->restoration) {
+            if(!own_forward||(have_prior&&!strcmp(prior,"access"))){*why="BLACK-05";goto done;}
+            if(!have_prior||strcmp(prior,"default")){*why="BLACK-13";goto done;}
+        } else if(!own_forward) {
+            /* A FORWARD binds the port's prior mode: this principal's own
+             * accepted port.config.read of this port, and only one taken
+             * since the port's mode could last have changed here (a
+             * forward/undo that may have had effect, or a reboot of the
+             * device). No such read: the forward still runs, bound to
+             * nothing, and can never be restored. */
+            if(sqlite3_prepare_v2(p->db,"SELECT port_mode FROM policy_attempts WHERE device_id=?1 AND resource=?2 COLLATE NOCASE AND uid=?3 AND operation='port.config.read' AND state='done' AND outcome='accepted' AND port_mode IS NOT NULL"
+                " AND id>COALESCE((SELECT MAX(id) FROM policy_attempts WHERE device_id=?1 AND ((resource=?2 COLLATE NOCASE AND operation IN ('port.access','port.access.undo')) OR operation='host.reboot')"
+                " AND NOT (state IN ('done','reconciled') AND COALESCE(outcome,'') IN ('rejected','not_sent'))),0) ORDER BY id DESC LIMIT 1",-1,&st,NULL)!=SQLITE_OK)goto done;
+            sqlite3_bind_int64(st,1,(sqlite3_int64)a->device_id);sqlite3_bind_text(st,2,a->resource,-1,SQLITE_TRANSIENT);sqlite3_bind_int64(st,3,a->uid);
+            rc=sqlite3_step(st);
+            if(rc!=SQLITE_ROW&&rc!=SQLITE_DONE)goto done;
+            if(rc==SQLITE_ROW){snprintf(prior,sizeof(prior),"%s",(const char *)sqlite3_column_text(st,0));have_prior=true;}
+            sqlite3_finalize(st);st=NULL;
+        }
+        /* else: a repeated forward by the same principal on a port it has
+         * not restored keeps the FIRST forward's recorded prior state —
+         * re-reading the port now would record its own change. */
     }
-    if(sqlite3_prepare_v2(p->db,"INSERT INTO policy_attempts(uid,device_id,operation,resource,command,policy_hash,state,created) VALUES(?,?,?,?,?,?,'pending',?)",-1,&st,NULL)!=SQLITE_OK)goto done;
+    if(sqlite3_prepare_v2(p->db,"INSERT INTO policy_attempts(uid,device_id,operation,resource,command,policy_hash,state,created,port_mode) VALUES(?,?,?,?,?,?,'pending',?,?)",-1,&st,NULL)!=SQLITE_OK)goto done;
     sqlite3_bind_int64(st,1,a->uid);sqlite3_bind_int64(st,2,(sqlite3_int64)a->device_id);
     sqlite3_bind_text(st,3,a->operation,-1,SQLITE_TRANSIENT);sqlite3_bind_text(st,4,a->resource,-1,SQLITE_TRANSIENT);
     sqlite3_bind_text(st,5,a->command,-1,SQLITE_TRANSIENT);sqlite3_bind_text(st,6,p->digest,-1,SQLITE_TRANSIENT);sqlite3_bind_int64(st,7,now);
+    /* Only a forward carries a bound prior mode. */
+    if(have_prior&&!a->restoration)sqlite3_bind_text(st,8,prior,-1,SQLITE_TRANSIENT);else sqlite3_bind_null(st,8);
     if(sqlite3_step(st)!=SQLITE_DONE)goto done;
     id=sqlite3_last_insert_rowid(p->db);sqlite3_finalize(st);st=NULL;
     if(sqlite3_prepare_v2(p->db,"UPDATE policy_control SET calls=calls+1,disruptive=disruptive+?,last_time=? WHERE id=1",-1,&st,NULL)!=SQLITE_OK){id=-1;goto done;}
@@ -456,11 +507,59 @@ int64_t virp_policy_reserve(virp_policy_t *p,const virp_policy_action_t *a,const
     txn=false;*why=NULL;
 done:sqlite3_finalize(st);if(txn)sqlite3_exec(p->db,"ROLLBACK",NULL,NULL,NULL);pthread_mutex_unlock(&p->lock);return id;
 }
-int virp_policy_finish(virp_policy_t *p,int64_t id,bool known) {
+static const char *outcome_name(virp_policy_outcome_t o) {
+    return o==VIRP_POLICY_ACCEPTED?"accepted":o==VIRP_POLICY_REJECTED?"rejected":o==VIRP_POLICY_NOT_SENT?"not_sent":NULL;
+}
+static const char *mode_name(virp_port_mode_t m) {
+    return m==VIRP_PORT_MODE_DEFAULT?"default":m==VIRP_PORT_MODE_ACCESS?"access":m==VIRP_PORT_MODE_TRUNK?"trunk":m==VIRP_PORT_MODE_OTHER?"other":NULL;
+}
+/* The port's configured mode, from the stanza a port.config.read returned.
+ * Deliberately narrow: exactly one `interface PORT` header for the port
+ * the action names, closed by `end`, at most one mode statement. Anything
+ * else (a truncated body, another port, two stanzas) captures nothing. */
+virp_port_mode_t virp_policy_port_mode(const virp_policy_action_t *a,const char *output,size_t len) {
+    if(!a||!output||strcmp(a->operation,"port.config.read")||strncmp(a->resource,"port:",5))return VIRP_PORT_MODE_UNCAPTURED;
+    char want[112];snprintf(want,sizeof(want),"interface %s",a->resource+5);
+    virp_port_mode_t mode=VIRP_PORT_MODE_DEFAULT;int stanza=0;bool stated=false;
+    for(size_t i=0;i<len;) {
+        size_t j=i;while(j<len&&output[j]!='\n')j++;
+        size_t b=i,e=j;
+        while(b<e&&(output[b]==' '||output[b]=='\t'||output[b]=='\r'))b++;
+        while(e>b&&(output[e-1]==' '||output[e-1]=='\t'||output[e-1]=='\r'))e--;
+        char line[128];size_t n=e-b;i=j+1;
+        if(memchr(output+b,0,n))return VIRP_PORT_MODE_UNCAPTURED;
+        if(n>=sizeof(line))continue; /* no statement of interest is this long */
+        for(size_t k=0;k<n;k++)line[k]=(char)tolower((unsigned char)output[b+k]);
+        line[n]=0;
+        if(!strncmp(line,"interface ",10)) {
+            if(stanza||strcasecmp(line,want))return VIRP_PORT_MODE_UNCAPTURED;
+            stanza=1;continue;
+        }
+        if(stanza!=1)continue;
+        if(!strcmp(line,"end")){stanza=2;continue;}
+        virp_port_mode_t m;
+        if(!strcmp(line,"switchport mode access"))m=VIRP_PORT_MODE_ACCESS;
+        else if(!strcmp(line,"switchport mode trunk"))m=VIRP_PORT_MODE_TRUNK;
+        else if(!strncmp(line,"switchport mode ",16)||!strcmp(line,"no switchport"))m=VIRP_PORT_MODE_OTHER;
+        else continue;
+        if(stated)return VIRP_PORT_MODE_UNCAPTURED;
+        stated=true;mode=m;
+    }
+    return stanza==2?mode:VIRP_PORT_MODE_UNCAPTURED;
+}
+int virp_policy_finish(virp_policy_t *p,int64_t id,bool known,virp_policy_outcome_t outcome,virp_port_mode_t observed) {
     if(!p||id<=0)return -1;
+    const char *o=known?outcome_name(outcome):NULL;
+    if(known&&!o)return -1;
+    const char *m=known&&outcome==VIRP_POLICY_ACCEPTED?mode_name(observed):NULL;
     pthread_mutex_lock(&p->lock);sqlite3_stmt *st=NULL;int rc=-1;
-    if(sqlite3_prepare_v2(p->db,"UPDATE policy_attempts SET state=? WHERE id=? AND state='pending'",-1,&st,NULL)==SQLITE_OK) {
-        sqlite3_bind_text(st,1,known?"done":"unknown",-1,SQLITE_STATIC);sqlite3_bind_int64(st,2,id);
+    /* port_mode on a port.access row is the PRIOR mode bound at
+     * reservation; settling never rewrites it. */
+    if(sqlite3_prepare_v2(p->db,"UPDATE policy_attempts SET state=?,outcome=?,port_mode=CASE WHEN operation='port.config.read' THEN ? ELSE port_mode END WHERE id=? AND state='pending'",-1,&st,NULL)==SQLITE_OK) {
+        sqlite3_bind_text(st,1,known?"done":"unknown",-1,SQLITE_STATIC);
+        if(o)sqlite3_bind_text(st,2,o,-1,SQLITE_STATIC);else sqlite3_bind_null(st,2);
+        if(m)sqlite3_bind_text(st,3,m,-1,SQLITE_STATIC);else sqlite3_bind_null(st,3);
+        sqlite3_bind_int64(st,4,id);
         if(sqlite3_step(st)==SQLITE_DONE&&sqlite3_changes(p->db)==1)rc=0;
     }
     sqlite3_finalize(st);pthread_mutex_unlock(&p->lock);return rc;

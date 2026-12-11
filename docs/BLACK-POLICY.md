@@ -108,11 +108,65 @@ catalog now covers the whole transaction, and nothing wider.
   Its authority is the `port.access` grant's: same device, endpoint and
   port, same approval requirement, and it is a mutation subject to the
   same protected-resource rules. At reservation it is additionally bound
-  to the journal: it is admitted only when the most recent settled change
-  to that exact port is a `port.access` made by the **same principal** and
-  not yet restored. So it cannot precede a change, cannot repeat, cannot
-  undo another principal's change, and is never a standing right to
-  mutate. An UNKNOWN forward change must be reconciled by the owner first.
+  to the journal, as the next two points describe. An UNKNOWN forward
+  change must be reconciled by the owner first.
+- **Only a change the device accepted can be restored** (2026-12-11).
+  When an attempt settles `done` the journal now records what the device
+  did with it, in `policy_attempts.outcome`: `accepted` (dispatched and
+  confirmed successful), `rejected` (dispatched; the device refused or
+  failed it — `EXECUTED_FAILED`) or `not_sent` (nothing reached the
+  device). Previously `done` meant only "dispatch uncertainty is closed",
+  so a `port.access` the switch had rejected, or that was never sent,
+  still made `port.access.undo` admissible against a port that had not
+  changed. A restoration is now admitted only when the most recent
+  forward/undo on that exact port **that the device accepted** is a
+  `port.access` by the **same principal**. So it cannot precede a change,
+  cannot follow a change that did not happen, cannot repeat, cannot undo
+  another principal's change, and is never a standing right to mutate.
+  A restoration the device itself rejected restored nothing and may be
+  attempted again. An UNKNOWN attempt has no outcome; when the owner
+  reconciles one, `owner.py reconcile --attempt N --outcome accepted`
+  records what the owner established on the device. Reconciled without
+  `--outcome`, a change is released but is never restorable.
+- **Restoration returns the port to its recorded prior state, not to the
+  platform default** (2026-12-11). `no switchport mode` puts a port in
+  the platform default mode. That is a restoration only if the port was
+  in that mode before the change. So:
+  - When a `port.config.read` is accepted, the daemon reads the port's
+    configured mode from the returned stanza and records it on that
+    attempt (`policy_attempts.port_mode`): `default` (no
+    `switchport mode` line), `access`, `trunk`, or `other` (dynamic, or
+    routed with `no switchport`). It records nothing unless the body is
+    exactly one complete stanza — `interface PORT` … `end` — for that
+    port with at most one mode statement; a truncated, rejected or
+    uncertain read captures nothing.
+  - When a `port.access` is reserved, the journal binds the prior mode to
+    it, in the same transaction: the mode from this principal's own most
+    recent captured read of that port, provided the read is newer than
+    anything in the journal that could have changed the port's mode
+    since (a forward or restoration on the port that may have taken
+    effect, or a reboot of the device). A second `port.access` by the
+    same principal on a port it has not yet restored keeps the first
+    one's recorded prior mode. With no qualifying read the change still
+    runs, bound to nothing.
+  - `port.access.undo` is then admitted only for prior mode `default`:
+
+    | Recorded prior mode | Restoration | Reason |
+    |---------------------|-------------|--------|
+    | `default` | admitted, once | — |
+    | `access` | refused | BLACK-05: the change altered nothing; there is nothing to restore |
+    | `trunk`, `other` | refused | BLACK-13: the catalog has no operation that expresses that state |
+    | not captured | refused | BLACK-13: where the port was is not on record |
+
+  Every refusal is before dispatch; the port is left as it stands. Limits,
+  stated plainly: the prior mode is what the device's running-config
+  showed at the time of the read, and the journal only knows about
+  changes made through this daemon. A change made out of band between
+  the read and the forward is not detected, and there is no maximum age
+  for the read. A port whose prior mode was `trunk` or `other`, or was
+  never read, cannot be put back by an agent after `port.access`; the
+  owner must do it. Only the mode is recorded and restored — not VLANs
+  or any other line of the port's configuration.
 - **Approval per rule.** A rule may set `"require_approval": true`. The
   gate ceiling for that operation is then held one tier below it, so the
   gate files a proposal and the operation runs only as an approved apply.
@@ -123,12 +177,18 @@ catalog now covers the whole transaction, and nothing wider.
   that time — and only for a change of this principal's that is still
   outstanding — the restoration alone remains admissible. With no
   `restore_expires` there is no such window.
-- **Limits.** The journal records that a forward change was settled, not
-  what the device's baseline was: binding the restoration to the *content*
-  of the baseline is the consumer's job (the Cage compares its saved
-  baseline against fresh verification reads). The journal also cannot
-  tell a forward change the device executed from one the driver reported
-  as not sent; both settle `done`.
+- **Limits.** The journal records one fact about the port's baseline —
+  its configured switchport mode — and nothing else. Comparing the rest
+  of the baseline against fresh verification reads is still the
+  consumer's job (the Cage does it). `accepted` means the driver reported
+  a confirmed success for the command; it is the device's answer, not an
+  independent check that the configuration took effect.
+- **Journal columns.** `outcome` and `port_mode` are additive, nullable
+  columns of `policy_attempts`. A journal created before them gains both
+  the first time this daemon opens it; rows already there keep NULL in
+  both, so a `port.access` made before the upgrade is not restorable by
+  an agent. The previous binary's statements name neither column, so a
+  rollback to it still opens the upgraded journal.
 
 VM forms are accepted only for Linux/Proxmox, with canonical decimal IDs >=100
 and no extra options. Cisco physical ports currently accept full `Ethernet` and
@@ -256,7 +316,10 @@ dispatcher cannot load the same journal concurrently.
 For UNKNOWN, stop the dispatcher, independently inspect the actual target, and
 record evidence with `reconcile --attempt ID --evidence 'specific evidence
 reference'`. Reconciliation requires exclusive journal custody and changes only
-that attempt's state. It neither repeats the command nor refunds budget. The
+that attempt's state — and, with `--outcome accepted|rejected|not_sent`, what
+the owner established the device did with it (see "Only a change the device
+accepted can be restored" above; without `--outcome` a reconciled change is
+never restorable). It neither repeats the command nor refunds budget. The
 evidence reference is an owner attestation, not a machine-verified postcondition.
 Autonomous reconciliation, service health/quorum checks, cross-node shared
 budgets, and automated recovery verification are future work.

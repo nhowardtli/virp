@@ -52,7 +52,7 @@ failure paths.
 | **Wire version v2** | Session-bound HMAC. | Historical/legacy; no supported consumer in this workflow |
 | **Supported clients** | v3: the Cage helper (`tools/cage/helper.py`) and everything built on it. v1: `api/server.py`, `api/validator`, autopilot. A client refuses a version it does not implement (§4). | Supported |
 | **Key custody** | O-Key, chain key and chain-signing secret stay in the daemon's boundary. Consumers and auditors of the v3 profile hold the **public** key only. Approval private keys are the owner's, separate from every agent identity. | Supported |
-| **Operation catalog** | Closed grammar in `src/virp_policy.c`; full list in `docs/BLACK-POLICY.md`. The port transaction: `port.read`, `port.config.read`, `switch.read`, `port.access`, and its restoration `port.access.undo`. Anything else is refused before dispatch. | Supported |
+| **Operation catalog** | Closed grammar in `src/virp_policy.c`; full list in `docs/BLACK-POLICY.md`. The port transaction: `port.read`, `port.config.read`, `switch.read`, `port.access`, and its restoration `port.access.undo`. Anything else is refused before dispatch. The restoration is admitted only for a `port.access` the device **accepted**, and only when the port's recorded prior mode was the platform default — the one state `no switchport mode` returns it to. A port that was already access, was a trunk (or dynamic, or routed), or whose prior mode was never read by an accepted `port.config.read`, is not restorable by an agent. | Supported |
 | **Evidence** | Every dispatch: `gate_intent` before, `gate_execution` (or `outcome` for an approved apply) after. On request, the daemon binds the exact frame it returns in a `gate_frame` record and issues a signed receipt. Agents cannot append to the chain. | Supported |
 | **Response validator** | Evidence binding for declared claims only; verdict semantics v2. `docs/VALIDATOR-MANIFEST-CONTRACT.md`. | Experimental — not for enforcement |
 | **Independent verification** | `virp chain verify --db <copy> --pubkey <pub>` verifies an exported chain with no secret. | Supported for chains written under `-S` |
@@ -186,6 +186,7 @@ Semantics that are easy to over-read:
 | Unauthorized caller | `test-black-policy-daemon` (in-process, a uid with no grant) | Not over the socket: this host cannot provide a second unprivileged uid |
 | Approval missing, altered, replayed; restoration bound to an outstanding change | `test-acceptance-workflow`, `test-black-policy` | Disposable test approver key |
 | Evidence failure before/after dispatch; crash between execution and evidence; restart; no retry | `test-policy-evidence-fi` | Fault-injection build only |
+| Restoration refused after a device-rejected or unsent forward; on an already-access port; with prior mode trunk/other (inexpressible); with no recorded prior mode. Refused before dispatch. | `test-port-undo-daemon` (through the daemon's execute path), `test-black-policy` (journal rules, journal upgrade) | Simulated in-memory switch; `autonomous` profile, so no approval ceremony in that suite. The mode parser has seen only simulated `show running-config interface` output. `owner.py reconcile --outcome` needs root and is not run by the tests. |
 | Lost response after dispatch | `test-port-native-pipeline` | Simulated |
 | Tampered evidence detected with the public key only | `test-acceptance-workflow` | — |
 | Root-custody loading of policy and journal (`virp_policy_load`) | **None in this tree's automated tests** | Needs a provisioned disposable host; environment-blocked here |
@@ -215,8 +216,14 @@ Moving a node to the behaviour described here:
 5. **Policy file fields.** New, optional: per-rule `require_approval`,
    per-principal `restore_expires`; new grantable operations `port.read`,
    `port.config.read`, `switch.read`. Unknown fields are still rejected, so
-   a policy using these needs a daemon from this tree. The journal schema
-   is unchanged.
+   a policy using these needs a daemon from this tree. The journal gains
+   two nullable columns (`outcome`, `port_mode`), added automatically the
+   first time this daemon opens an existing journal; the previous binary
+   can still open it afterwards. A `port.access` journalled before the
+   upgrade has neither value and cannot be restored by an agent. A
+   workflow that relies on `port.access.undo` must run its approved
+   `port.config.read` on the port, as the same principal, **before** the
+   change — otherwise the undo is refused.
 6. **Validator clients.** `decision` for an empty-assertion turn is now
    `warn` (was `pass`); codes 10–19 and `verdict_version: 2` exist. A
    pre-v2 client must be updated before relying on the validator.

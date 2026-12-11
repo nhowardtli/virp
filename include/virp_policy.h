@@ -43,7 +43,32 @@ int virp_policy_check(virp_policy_t *, uid_t, const virp_device_t *,
 /* Durable reservation BEFORE dispatch; quotas survive restart and policy edits. */
 int64_t virp_policy_reserve(virp_policy_t *, const virp_policy_action_t *,
                             const char **reason);
-int virp_policy_finish(virp_policy_t *, int64_t, bool known);
+/* What the device did with a dispatched operation, as far as the daemon
+ * could establish. Recorded in the journal when an attempt settles 'done'.
+ * ACCEPTED is the only outcome that makes a change something to restore. */
+typedef enum {
+    VIRP_POLICY_NOT_SENT = 0,   /* nothing reached the device */
+    VIRP_POLICY_ACCEPTED,       /* dispatched, device confirmed success */
+    VIRP_POLICY_REJECTED        /* dispatched, device refused or failed it */
+} virp_policy_outcome_t;
+/* A port's configured switchport mode, read from the body of a
+ * `show running-config interface PORT`. UNCAPTURED means the body was not
+ * a complete stanza for that exact port and nothing may be concluded. */
+typedef enum {
+    VIRP_PORT_MODE_UNCAPTURED = 0,
+    VIRP_PORT_MODE_DEFAULT,     /* no `switchport mode` line: platform default */
+    VIRP_PORT_MODE_ACCESS,
+    VIRP_PORT_MODE_TRUNK,
+    VIRP_PORT_MODE_OTHER        /* dynamic, routed (`no switchport`), anything else */
+} virp_port_mode_t;
+/* UNCAPTURED unless `a` is a port.config.read and `output` holds exactly
+ * one complete stanza (`interface PORT` ... `end`) for a's own port. */
+virp_port_mode_t virp_policy_port_mode(const virp_policy_action_t *a,
+                                       const char *output, size_t len);
+/* Settle a reservation. known=false leaves it UNKNOWN and records no
+ * outcome. `observed` is stored only on an ACCEPTED port.config.read. */
+int virp_policy_finish(virp_policy_t *, int64_t, bool known,
+                       virp_policy_outcome_t outcome, virp_port_mode_t observed);
 /* A narrow dispatch capability, never a general BLACK passthrough. */
 bool virp_policy_reboot_permitted(const char *command);
 void virp_policy_dispatch_enter(const virp_policy_action_t *action);

@@ -43,6 +43,7 @@ VIRP_TOOL = pathlib.Path(os.environ.get('VIRP_TOOL', str(REPO / 'build/virp-tool
 EXPORTER = REPO / 'tools/bundle/virp_export_bundle.py'
 FORWARD = 'interface Ethernet0/1 switchport mode access'
 UNDO = 'interface Ethernet0/1 no switchport mode'
+CONFIG = 'show running-config interface Ethernet0/1'
 STEPS = ['port_prepare_mode_access', 'port_authorize', 'port_preflight',
          'port_apply', 'port_verify', 'port_restore', 'port_verify_restored']
 
@@ -59,6 +60,14 @@ class Acceptance(pipeline.NativePipeline):
             return [(o, r.lower(), s, u) for o, r, s, u in db.execute(
                 'SELECT operation,resource,state,uid FROM policy_attempts WHERE '
                 + where + ' ORDER BY id', args)]
+
+    def port_modes(self):
+        """(operation, outcome, port_mode) for the port's config reads and
+        forward changes, as the owner's journal recorded them."""
+        with sqlite3.connect('file:%s?mode=ro' % (self.root / 'policy.db'), uri=True) as db:
+            return list(db.execute(
+                "SELECT operation,outcome,port_mode FROM policy_attempts WHERE "
+                "operation IN ('port.config.read','port.access') ORDER BY id"))
 
     def refused(self, request):
         """The daemon's code for a request refused outright (no frame)."""
@@ -312,9 +321,15 @@ class Acceptance(pipeline.NativePipeline):
         self.assertEqual(self.journal(), [])
 
         # After a real, approved change the same restoration is admitted once.
+        # The principal's approved config read comes first: it is what puts
+        # the port's prior mode on record for the change that follows.
+        _, before = self.observe('config-before', CONFIG, proposal_id=self.approve(CONFIG))
+        self.assertEqual(before['subtype'], 7, before['output'])
+        self.assertEqual(self.port_modes(), [('port.config.read', 'accepted', 'default')])
         _, applied = self.observe('forward', FORWARD, proposal_id=self.approve(FORWARD))
         self.assertEqual(applied['subtype'], 7, applied['output'])
         self.assertEqual(self.device(), {'access': True, 'writes': 1})
+        self.assertEqual(self.port_modes()[-1], ('port.access', 'accepted', 'default'))
         _, restored = self.observe('undo', UNDO, proposal_id=self.approve(UNDO))
         self.assertEqual(restored['subtype'], 7, restored['output'])
         self.assertEqual(self.device(), {'access': False, 'writes': 2})
@@ -323,6 +338,9 @@ class Acceptance(pipeline.NativePipeline):
         self.assertEqual(self.device()['writes'], 2)
 
         # A consumed approval cannot be replayed to execute a second time.
+        # (A fresh read first: the earlier one predates the last transaction
+        # and no longer says where the port is.)
+        self.observe('config-before-2', CONFIG, proposal_id=self.approve(CONFIG))
         used = self.approve(FORWARD)
         _, once = self.observe('forward-2', FORWARD, proposal_id=used)
         self.assertEqual(once['subtype'], 7)
@@ -354,6 +372,28 @@ class Acceptance(pipeline.NativePipeline):
 
         print('ACCEPTANCE (simulated device): restoration refused without an outstanding change, admitted '
               'exactly once after one; replayed, altered and missing approvals refused')
+
+    def test_restoration_needs_the_recorded_prior_state(self):
+        """An approved, accepted change whose prior port state was never
+        read is not restorable — even with a genuine approval for the
+        restoration. The port is left as it stands, for the owner."""
+        _, applied = self.observe('forward-unread', FORWARD, proposal_id=self.approve(FORWARD))
+        self.assertEqual(applied['subtype'], 7, applied['output'])
+        self.assertEqual(self.port_modes(), [('port.access', 'accepted', None)])
+        _, refused = self.observe('undo-unread', UNDO, proposal_id=self.approve(UNDO))
+        self.assertEqual(refused['subtype'], 15)
+        self.assertIsNone(refused['execution_entry'])
+        self.assertEqual(self.device(), {'access': True, 'writes': 1})
+        self.assertEqual(self.journal("operation='port.access.undo'"), [])
+
+        # Reading the port NOW records the principal's own change (access),
+        # not where the port was, and does not make the undo admissible.
+        _, after = self.observe('config-after', CONFIG, proposal_id=self.approve(CONFIG))
+        self.assertEqual(after['subtype'], 7, after['output'])
+        self.assertEqual(self.port_modes()[-1], ('port.config.read', 'accepted', 'access'))
+        _, still = self.observe('undo-unread-2', UNDO, proposal_id=self.approve(UNDO))
+        self.assertEqual(still['subtype'], 15)
+        self.assertEqual(self.device(), {'access': True, 'writes': 1})
 
 
 if __name__ == '__main__':

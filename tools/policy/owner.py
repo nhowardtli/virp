@@ -51,7 +51,13 @@ def main():
     parser.add_argument('--profile', choices=['observe', 'supervised', 'autonomous'])
     parser.add_argument('--attempt', type=int)
     parser.add_argument('--evidence', default='')
+    parser.add_argument('--outcome', choices=['accepted', 'rejected', 'not_sent'],
+                        help='reconcile only: what the owner established the device did with the attempt. '
+                             'Without it the attempt is released but records no outcome, and a change '
+                             'reconciled that way can never be restored by port.access.undo')
     args = parser.parse_args()
+    if args.outcome is not None and args.action != 'reconcile':
+        parser.error('--outcome applies to reconcile only')
     if os.geteuid() != 0:
         parser.error('owner administration requires root; do not delegate this executable to agents')
     os.umask(0o077)
@@ -138,11 +144,19 @@ def main():
         else:
             if args.attempt is None:
                 parser.error('reconcile requires an exact --attempt')
-            cur = db.execute("UPDATE policy_attempts SET state='reconciled' WHERE id=? AND state IN ('pending','unknown')", (args.attempt,))
+            if args.outcome is None:
+                cur = db.execute("UPDATE policy_attempts SET state='reconciled' WHERE id=? AND state IN ('pending','unknown')", (args.attempt,))
+            else:
+                # The outcome column is added by the daemon when it opens the
+                # journal. This tool does not alter the schema itself.
+                if 'outcome' not in [row[1] for row in db.execute('PRAGMA table_info(policy_attempts)')]:
+                    raise ValueError('journal has no outcome column yet; start the current daemon on it once, then reconcile')
+                cur = db.execute("UPDATE policy_attempts SET state='reconciled',outcome=? WHERE id=? AND state IN ('pending','unknown')", (args.outcome, args.attempt))
             if cur.rowcount != 1:
                 raise ValueError('attempt missing or already reconciled; no replay performed')
         db.execute('INSERT INTO policy_owner_events(created,action,attempt_id,evidence) VALUES(?,?,?,?)',
-                   (int(time.time()), args.action, args.attempt, args.evidence))
+                   (int(time.time()), args.action if args.outcome is None else 'reconcile:' + args.outcome,
+                    args.attempt, args.evidence))
     print('Owner decision recorded. No command replayed; budgets and original attempt records retained.')
 
 

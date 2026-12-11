@@ -3386,6 +3386,11 @@ static _Thread_local struct {
      * with policy_refuse_obs() before it does anything else (M9). */
     const char *refusal;
     uid_t refusal_uid;
+    /* What the device did, and (port.config.read only) the port mode the
+     * returned stanza shows. Zero = NOT_SENT / UNCAPTURED, which is the
+     * truth until the driver has been called. */
+    virp_policy_outcome_t outcome;
+    virp_port_mode_t port_mode;
 } policy_call;
 
 /* =========================================================================
@@ -3536,6 +3541,22 @@ static virp_error_t policy_driver_execute(const virp_driver_t *drv,
          result->disposition == VIRP_DISPOSITION_EXECUTED_FAILED);
     /* This closes dispatch uncertainty, NOT an application success assertion.
      * Preserve exit_code_trusted and the original disposition in signed evidence. */
+    /* The journal additionally records WHAT the device did. Only a
+     * confirmed success is ACCEPTED: a restoration is admissible against
+     * nothing else (virp_policy_reserve). */
+    policy_call.outcome = VIRP_POLICY_NOT_SENT;
+    policy_call.port_mode = VIRP_PORT_MODE_UNCAPTURED;
+    if (policy_call.known &&
+        !(result->no_dispatch || result->disposition == VIRP_DISPOSITION_NOT_SENT)) {
+        policy_call.outcome =
+            result->disposition == VIRP_DISPOSITION_EXECUTED_CONFIRMED && result->success
+                ? VIRP_POLICY_ACCEPTED : VIRP_POLICY_REJECTED;
+        if (policy_call.policy && policy_call.outcome == VIRP_POLICY_ACCEPTED &&
+            !result->output_truncated &&
+            result->output_len <= sizeof(result->output))
+            policy_call.port_mode = virp_policy_port_mode(&policy_call.action,
+                result->output, result->output_len);
+    }
     return err;
 }
 
@@ -3611,7 +3632,8 @@ virp_error_t onode_execute_obs_ex(onode_state_t *state,
         bool degraded = state->evidence_degraded;
         pthread_mutex_unlock(&state->state_mutex);
         if (virp_policy_finish(policy_call.policy, policy_call.ticket,
-                policy_call.known && err == VIRP_OK && !degraded))
+                policy_call.known && err == VIRP_OK && !degraded,
+                policy_call.outcome, policy_call.port_mode))
             err = VIRP_ERR_ACTION_FORBIDDEN; /* durable pending remains */
     }
     memset(&policy_call, 0, sizeof(policy_call));
