@@ -3460,8 +3460,11 @@ static virp_error_t policy_refuse_obs(onode_state_t *state,
 
     if (state->chain_enabled) {
         char session_id[96];
-        snprintf(session_id, sizeof(session_id), "gate-enforce:%s",
-                 known ? device_name : ONODE_SEPARATOR_UNKNOWN_DEVICE);
+        /* From the native session table, like every other producer
+         * (issue #34): never formatted by hand. */
+        virp_chain_native_session_name(VIRP_NATIVE_SESSION_GATE_ENFORCE,
+                 known ? device_name : ONODE_SEPARATOR_UNKNOWN_DEVICE,
+                 session_id, sizeof(session_id));
 
         char *body = NULL;
         cJSON *o = cJSON_CreateObject();

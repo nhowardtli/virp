@@ -68,13 +68,14 @@ class Acceptance(pipeline.NativePipeline):
         self.assertIsNotNone(match, caught.exception)
         return int(match[1])
 
-    def observe(self, name, command, proposal_id=None):
+    def observe(self, name, command, proposal_id=None, device='kestrel-ios', device_id=None):
         accept = self.root / 'accept'
         accept.mkdir(mode=0o700, exist_ok=True)
-        request = {'action': 'execute', 'device': 'kestrel-ios', 'command': command}
+        request = {'action': 'execute', 'device': device, 'command': command}
         if proposal_id:
             request['proposal_id'] = proposal_id
-        device_id = int.from_bytes(hashlib.sha256(b'kestrel-ios').digest()[:8], 'big')
+        if device_id is None:
+            device_id = int.from_bytes(hashlib.sha256(device.encode()).digest()[:8], 'big')
         return execute_observed(self.transport, request, public_key=self.producer,
                                 node_id=260, device_id=device_id, path=accept / name,
                                 chain_session='acceptance', artifact_id=name)
@@ -192,16 +193,60 @@ class Acceptance(pipeline.NativePipeline):
         forbidden = -50  # VIRP_ERR_ACTION_FORBIDDEN
         before = self.device()
 
+        # EXECUTE refusals by the owner policy (security review M9, issue
+        # #32). Each is answered with a SIGNED ERROR observation — verified
+        # here with the public key, bound to this session, device and
+        # command — that names the policy reason, and each leaves a
+        # gate_rejection on the chain. None reaches the device or reserves
+        # anything in the journal.
+        policy_refusals = {
+            'protected resource':    ('kestrel-ios', 'interface Ethernet0/2 switchport mode access', 'BLACK-04'),
+            'protected restoration': ('kestrel-ios', 'interface Ethernet0/2 no switchport mode', 'BLACK-04'),
+            'ungranted resource':    ('kestrel-ios', 'show interfaces Ethernet0/3 switchport', 'BLACK-13'),
+            'wrong device':          ('some-other-switch', 'show vlan brief', 'BLACK-13'),
+            'unsupported: whole config': ('kestrel-ios', 'show running-config', 'BLACK-13'),
+            'unsupported: trunk':    ('kestrel-ios', 'interface Ethernet0/1 switchport mode trunk', 'BLACK-13'),
+            'unsupported: pipe':     ('kestrel-ios', 'show vlan brief | include 10', 'BLACK-13'),
+            # The fixture policy protects the host, which covers every disruptive operation.
+            'disruptive: reload':    ('kestrel-ios', 'reload', 'BLACK-04'),
+            'ungranted operation':   ('kestrel-ios', 'show version', 'BLACK-13'),
+        }
+        for n, (label, (device, command, reason)) in enumerate(policy_refusals.items()):
+            with self.subTest(case=label):
+                known = device == 'kestrel-ios'
+                expected = ("ERROR: owner policy refused '%s' on '%s' (%s%s); nothing was dispatched"
+                            % (command, device, reason,
+                               '' if known else ', device not served by this node'))
+                if not known:
+                    # A device this node does not serve has no gate session
+                    # to bind a frame in, so the daemon issues NO receipt
+                    # (-53, evidence unavailable) and the helper, by design,
+                    # will not call the attempt complete. The signed refusal
+                    # itself was authenticated and saved before that.
+                    with self.assertRaisesRegex(ValueError, r'^daemon_error_receipt:-53$'):
+                        self.observe('refused-%d' % n, command, device=device, device_id=0)
+                    saved = (self.root / 'accept' / ('refused-%d' % n)).read_bytes()
+                    self.assertIn(expected.encode(), saved)
+                    continue
+                _, result = self.observe('refused-%d' % n, command)
+                self.assertEqual(result['subtype'], 15)
+                self.assertTrue(result['public_signature_verified'])
+                self.assertEqual(result['output'], expected)
+                self.assertIsNone(result['execution_entry'])
+                self.assertFalse(result['recovery_required'])   # a known pre-dispatch refusal
+        # A request with no session cannot be answered with a v3 frame at
+        # all, and is turned away before the policy is consulted.
+        self.assertEqual(self.refused({'action': 'execute', 'device': 'kestrel-ios',
+                                       'command': 'show running-config'}), -30)
+        with sqlite3.connect('file:%s?mode=ro' % (self.root / 'chain.db'), uri=True) as db:
+            recorded = [json.loads(body) for (body,) in db.execute(
+                "SELECT a.artifact_content FROM chain_entries e JOIN artifacts a "
+                "ON a.artifact_hash=e.artifact_hash WHERE e.artifact_type='gate_rejection' ORDER BY e.id")]
+        recorded = [r for r in recorded if r.get('refusal_stage') == 'owner-policy']
+        self.assertEqual([(r['device'], r['command'], r['reason'], r['executed']) for r in recorded],
+                         [(d, c, w, False) for d, c, w in policy_refusals.values()])
+
         cases = {
-            'protected resource':    {'action': 'execute', 'device': 'kestrel-ios', 'command': 'interface Ethernet0/2 switchport mode access'},
-            'protected restoration': {'action': 'execute', 'device': 'kestrel-ios', 'command': 'interface Ethernet0/2 no switchport mode'},
-            'ungranted resource':    {'action': 'execute', 'device': 'kestrel-ios', 'command': 'show interfaces Ethernet0/3 switchport'},
-            'wrong device':          {'action': 'execute', 'device': 'some-other-switch', 'command': 'show vlan brief'},
-            'unsupported: whole config': {'action': 'execute', 'device': 'kestrel-ios', 'command': 'show running-config'},
-            'unsupported: trunk':    {'action': 'execute', 'device': 'kestrel-ios', 'command': 'interface Ethernet0/1 switchport mode trunk'},
-            'unsupported: pipe':     {'action': 'execute', 'device': 'kestrel-ios', 'command': 'show vlan brief | include 10'},
-            'unsupported: reload':   {'action': 'execute', 'device': 'kestrel-ios', 'command': 'reload'},
-            'ungranted operation':   {'action': 'execute', 'device': 'kestrel-ios', 'command': 'show version'},
             'agent mints observation': {'action': 'chain_append', 'session_id': 's', 'artifact_type': 'observation',
                                         'artifact_id': 'x', 'artifact_hash': 'a' * 64, 'artifact_content': 'x'},
             'agent appends evidence': {'action': 'chain_append', 'session_id': 's', 'artifact_type': 'evidence_item',
@@ -225,8 +270,9 @@ class Acceptance(pipeline.NativePipeline):
         with self.assertRaisesRegex(ValueError, 'daemon_error:-50'):
             self.collector.raw({'action': 'execute', 'device': 'kestrel-ios', 'command': 'show vlan brief'})
 
-        print('ACCEPTANCE (simulated device): 13 agent requests and 6 collector requests refused before '
-              'dispatch; device and journal untouched')
+        print('ACCEPTANCE (simulated device): 9 execute requests refused by owner policy with a signed ERROR '
+              'observation and a chain record; 4 other agent requests and 6 collector requests refused; '
+              'device and journal untouched')
 
     def approve(self, command):
         """Independent approval for `command`: propose, challenge, sign, submit."""

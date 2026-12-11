@@ -89,6 +89,13 @@ int main(int argc, char **argv)
 
     virp_driver_mock_init();
     if (onode_init(&node, 0x00000E2E, NULL, sock) != VIRP_OK) DIE("onode_init");
+    /* okey.bin (documented above): this fixture's DISPOSABLE O-Key, so a
+     * test can check the HMAC on a frame the daemon returned. */
+    {
+        char okey_file[256];
+        if (snprintf(okey_file, sizeof(okey_file), "%s/okey.bin", argv[1]) >= (int)sizeof(okey_file) ||
+            virp_key_save_file(&node.okey, okey_file) != VIRP_OK) DIE("okey.bin");
+    }
     node.ctx = virp_context_new();
     if (!node.ctx) DIE("context");
     /* Production posture: ENFORCE, evidence required (the compiled-in

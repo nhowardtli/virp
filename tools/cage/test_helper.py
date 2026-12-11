@@ -19,6 +19,14 @@ class Contract(unittest.TestCase):
  def test_unclassified_predispatch_refusal(self):
   r=self.check(self.frame(typ=15,tier=0,body=b"ERROR: multi-command / illegal separator rejected for 'SW-3850': pipe"))
   self.assertEqual(r['subtype'],15)
+ def test_unclassified_owner_policy_refusal(self):
+  # Security review M9 / issue #32: an owner-policy refusal is a signed
+  # ERROR observation stamped UNCLASSIFIED (no classifier ever ran).
+  r=self.check(self.frame(typ=15,tier=0,body=b"ERROR: owner policy refused 'show running-config' on 'SW-3850' (BLACK-13); nothing was dispatched"))
+  self.assertEqual(r['subtype'],15)
+  # The words must OPEN the payload: a device echoing them does not qualify.
+  with self.assertRaises(ValueError):self.check(self.frame(typ=15,tier=0,body=b"x ERROR: owner policy refused 'a' on 'b' (BLACK-13)"))
+  with self.assertRaises(ValueError):self.check(self.frame(typ=7,tier=0,body=b"ERROR: owner policy refused 'a' on 'b' (BLACK-13)"))
  def test_unclassified_success_or_unknown_error_refused(self):
   for typ,body in [(7,b'output'),(15,b'ERROR: unexpected'),(15,b'ERROR: outcome UNKNOWN failed')]:
    with self.subTest(typ=typ,body=body),self.assertRaises(ValueError):self.check(self.frame(typ=typ,tier=0,body=body))

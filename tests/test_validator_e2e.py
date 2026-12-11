@@ -24,10 +24,12 @@ tests/test_validator_binding.c.
 """
 
 import hashlib
+import hmac
 import json
 import os
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -319,7 +321,39 @@ class ValidatorE2E(unittest.TestCase):
         rc = execute_with_receipt("mock-1", "show running-config",
                                   socket_path=self.sock_path)
         self.assertFalse(rc.recorded)
-        self.assertEqual(len(rc.observation), 4)
+        self.assertIsNone(rc.artifact_hash)
+        # The refusal is a signed ERROR observation, not a bare 4-byte
+        # code (security review M9, issue #32): it says which policy
+        # reason refused which command, and that nothing was dispatched.
+        self.assertGreater(len(rc.observation), 60)
+        self.assertEqual(rc.observation[0], 1)                 # v1 frame
+        self.assertEqual(rc.observation[9], 0)                 # tier UNCLASSIFIED
+        self.assertEqual(rc.observation[56], 15)               # VIRP_OBS_ERROR
+        (length,) = struct.unpack_from("!H", rc.observation, 58)
+        text = rc.observation[60:60 + length].decode()
+        self.assertEqual(text, "ERROR: owner policy refused 'show running-config' on "
+                               "'mock-1' (BLACK-13); nothing was dispatched")
+        # Signed: the v1 HMAC under the daemon's O-Key covers bytes
+        # [0:24] and [56:end].
+        with open(os.path.join(self.tmp, "okey.bin"), "rb") as f:
+            okey = f.read()
+        self.assertEqual(len(okey), 32)
+        mac = hmac.new(okey, rc.observation[:24] + rc.observation[56:], "sha256").digest()
+        self.assertEqual(mac, rc.observation[24:56])
+        # ...and it is on the chain, in the device's gate session, as a
+        # rejection: durable evidence of the refusal, and not an execution.
+        with sqlite3.connect("file:%s?mode=ro" % self.chain_db, uri=True) as db:
+            rows = db.execute(
+                "SELECT e.session_id, a.artifact_content FROM chain_entries e "
+                "JOIN artifacts a ON a.artifact_hash = e.artifact_hash "
+                "WHERE e.artifact_type = 'gate_rejection'").fetchall()
+        mine = [json.loads(b) for s, b in rows
+                if s == "gate-enforce:mock-1" and json.loads(b).get("refusal_stage") == "owner-policy"]
+        self.assertEqual(len(mine), 1, rows)
+        self.assertEqual(mine[0]["reason"], "BLACK-13")
+        self.assertEqual(mine[0]["command"], "show running-config")
+        self.assertIs(mine[0]["executed"], False)
+        self.assertEqual(mine[0]["message"], text)
 
     def test_block_prose_hash_mismatch(self):
         """Declared prose_hash does not match SHA-256(prose) → BLOCK."""
