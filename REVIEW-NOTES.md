@@ -424,10 +424,19 @@ is caller-supplied and is not a chain session.
 
 **Verified.** GATE 1 reserved types, nothing reserved sessions.
 
-**Changed.** `chain_append` and `validate_turn` refuse a session id
-starting with `gate-enforce:`, `gate-separator:`, `approval:` or
-`node-config:`. For `validate_turn` both the request's `session_id` and
-the manifest's root `session_id` are checked.
+**Changed.** `chain_append` refuses a session id starting with any
+prefix in the native session table (`gate-enforce:`, `gate-separator:`,
+`approval:`, `node-config:`, `validation:`).
+
+`validate_turn` was changed again after the rebase onto main (issue #34
+requires that a turn be able to *name* `gate-enforce:<device>`, where the
+executions it cites are recorded). It may now name a native session, and
+reads evidence from it; its `validation` entry is recorded under
+`validation:<subject>` instead, never in the session named. A reserved
+name the validator would write to as named — a plain token ending in
+`@<epoch>`, a native prefix with no valid subject — is still refused.
+Both the request's `session_id` and the manifest's root `session_id` are
+checked.
 
 **"The native-epoch prefix" does not exist.** The epoch is a *suffix*,
 `<session>@<epoch>`, applied in `chain_append_locked` to three of the
@@ -492,6 +501,11 @@ templates' longest hostname is 18.
 
 ### M8 — nanosecond fields
 
+This is [issue #25](https://github.com/nhowardtli/virp/issues/25)
+("Chain artifact bodies store nanosecond timestamps as JSON doubles"),
+reported independently from a physical fleet: the same three fields,
+`intent_ns`, `emitted_ns` and `approved_at_ns`.
+
 See [Read this first](#read-this-first). Readers checked:
 `report/verify.py`, `report/virp_report.py`, the C verifier,
 `src/virp_tool.c` (uses the `canonical` hex), `tacacs/` (reads the
@@ -502,6 +516,11 @@ the three as numbers from daemon output.
 updated.
 
 ### M9 — policy refusals
+
+This is [issue #32](https://github.com/nhowardtli/virp/issues/32)
+("Owner-policy BLACK refusals leave no signed or durable record").
+See also "After the rebase onto main" below for the receipt path and the
+clients that had to learn the new frame.
 
 **Verified.** `return VIRP_ERR_ACTION_FORBIDDEN` with a stderr line.
 
@@ -747,6 +766,32 @@ review's regressions run there. Added: a `thread-sanitizer` job and the
 fuzz steps.
 
 ---
+
+## After the rebase onto main (69b0892)
+
+Main gained the validate_turn evidence binding (#34, #31), the execution
+receipt, the owner-policy port transaction and the v3 reference profile
+while this branch was open. The rebase applied with three textual
+conflicts (Makefile, H4, M3). What did not fit, and what was done:
+
+| Where | What happened after the rebase | Resolution | Test |
+|-------|-------------------------------|------------|------|
+| M5 × #34 | M5 refused any `validate_turn` naming a daemon session; #34 needs `gate-enforce:<device>` to be nameable. Main, for its part, wrote the `validation` entry *into* that gate session. | Cite, do not write: the decision goes to `validation:<subject>`. | `t_M5_reserved_sessions_refused_externally`; `test-validator-binding` 29/29 |
+| M9 × receipt path | The refusal's session was hand-formatted (`"gate-enforce:%s"`); the Cage helper refused the tier-0 frame; two suites asserted the old bare `-50`. | `virp_chain_native_session_name()`; helper accepts a tier-0 ERROR opening with `ERROR: owner policy refused `; suites assert the signed frame and its chain record. | `test-validator-e2e`, `test-acceptance-workflow`, `tools/cage/test_helper.py`, `check-session-name-producers` |
+| H4 × port transaction | `gate_policy_tier` derived the policy tier from `effect`; main's catalog has a read rated YELLOW (`port.config.read`). | Policy side is `action->tier`. | `t_H4_port_transaction_tiers` |
+| H4 × port fixture | The port suites ended in `transport_outcome_unresolved`. Cause: the fixture's stand-in driver left every `interface …` line UNCLASSIFIED, which H4 fails closed; and the helper raised on the M9 frame. Not M1/M2 (the `evidence_receipt` member is parsed, as a strict boolean) and not the M16 rate limit (it never fired in those suites). | Fixture driver uses the real Cisco tiers. The real table already agrees with the catalog for all nine commands of the transaction. | `t_H4_port_transaction_tiers`, `test-port-native-pipeline`, `test-acceptance-workflow` |
+| M14 × `test-onode` | The per-uid worker cap closes connections during the 800-call storm; when that close beat the client's `send()`, the test process died of SIGPIPE. | Test client only: `MSG_NOSIGNAL`, and a refused call is offered again. | `test-onode`, 12/12 pinned to one CPU |
+
+**Client-visible, in addition to the lists above**
+
+- A v3 execute with no bound session is answered `-30` before the owner
+  policy is consulted: a signed v3 refusal cannot be produced without a
+  session. With a session, a policy refusal is a signed ERROR.
+- A policy refusal for a device the node does not serve is signed, but
+  an execution receipt for it is `-53`: there is no gate session to bind
+  the frame in. The Cage helper will not call such an attempt complete.
+- `validate_turn` decisions about a turn naming a daemon session are
+  found under `validation:<subject>`, not in the session named.
 
 ## Deployment notes
 
