@@ -25,6 +25,7 @@
 #include "virp_onode.h"
 #include "virp_obskey.h"
 #include "virp_scrub.h"
+#include <errno.h>
 #include <sodium.h>
 #include "virp_driver.h"
 #include <signal.h>
@@ -204,10 +205,14 @@ static ssize_t client_request(const char *json,
     /* Send v2 framed request */
     size_t json_len = strlen(json);
     uint32_t frame_len = htonl((uint32_t)(1 + json_len));  /* version byte + JSON */
-    send(fd, &frame_len, 4, 0);
+    /* MSG_NOSIGNAL: the daemon may close first (peer not on the
+     * allowlist, per-uid worker cap). That is an answer this function
+     * reports as -1 below, not a reason for the test process to die of
+     * SIGPIPE between two of these sends. */
+    send(fd, &frame_len, 4, MSG_NOSIGNAL);
     uint8_t version = VIRP_FRAME_VERSION;
-    send(fd, &version, 1, 0);
-    send(fd, json, json_len, 0);
+    send(fd, &version, 1, MSG_NOSIGNAL);
+    send(fd, json, json_len, MSG_NOSIGNAL);
 
     /* Brief pause to let O-Node process */
     usleep(50000);
@@ -1956,25 +1961,49 @@ TEST(test_concurrent_clients_no_head_of_line)
 /* One v2 framed request in a single send(), then close WITHOUT reading
  * the response. Retries connect briefly (accept-queue pressure under the
  * storm test). Returns 0 once the request left the socket. */
+/*
+ * Connect, send `len` bytes, close without reading.
+ *
+ * The daemon may close a connection AT ADMISSION, before reading
+ * anything: one uid may hold at most ONODE_MAX_WORKERS_PER_UID workers
+ * (security review M14), and a storm of clients that hang up at once
+ * leaves workers still draining while the next clients arrive. A send
+ * into such a connection fails with EPIPE/ECONNRESET. That is the daemon
+ * answering, not a lost call, so:
+ *  - MSG_NOSIGNAL: this process must not die of SIGPIPE on it (it did —
+ *    exit 141 — whenever the refusal won the race with the send);
+ *  - the call is offered again, a bounded number of times, until the
+ *    daemon admits it. A call it never admits is still a failure.
+ */
+static int fire_and_close_bytes(const void *buf, size_t len)
+{
+    for (int attempt = 0; attempt < 2000; attempt++) {
+        int fd = -1;
+        for (int tries = 0; tries < 5 && fd < 0; tries++) {
+            fd = client_connect();
+            if (fd < 0) usleep(1000);
+        }
+        if (fd < 0) return -1;
+        ssize_t n = send(fd, buf, len, MSG_NOSIGNAL);
+        int e = errno;
+        close(fd);   /* gone before the daemon can respond */
+        if (n == (ssize_t)len) return 0;
+        if (n >= 0 || (e != EPIPE && e != ECONNRESET)) return -1;
+        usleep(1000);   /* refused at admission: let workers drain */
+    }
+    return -1;
+}
+
 static int fire_and_close_framed(const char *json)
 {
-    int fd = -1;
-    for (int tries = 0; tries < 5 && fd < 0; tries++) {
-        fd = client_connect();
-        if (fd < 0) usleep(1000);
-    }
-    if (fd < 0) return -1;
-
     uint8_t req[512];
     size_t json_len = strlen(json);
-    if (5 + json_len > sizeof(req)) { close(fd); return -1; }
+    if (5 + json_len > sizeof(req)) return -1;
     uint32_t frame_len = htonl((uint32_t)(1 + json_len));
     memcpy(req, &frame_len, 4);
     req[4] = VIRP_FRAME_VERSION;
     memcpy(req + 5, json, json_len);
-    ssize_t n = send(fd, req, 5 + json_len, 0);
-    close(fd);   /* gone before the daemon can respond */
-    return (n == (ssize_t)(5 + json_len)) ? 0 : -1;
+    return fire_and_close_bytes(req, 5 + json_len);
 }
 
 /* v1-style client: raw unframed JSON, closed immediately. The daemon's
@@ -1982,17 +2011,9 @@ static int fire_and_close_framed(const char *json)
  * site must also be SIGPIPE-safe. */
 static int fire_and_close_v1(void)
 {
-    int fd = -1;
-    for (int tries = 0; tries < 5 && fd < 0; tries++) {
-        fd = client_connect();
-        if (fd < 0) usleep(1000);
-    }
-    if (fd < 0) return -1;
-
     const char *json = "{\"action\":\"heartbeat\"}";
-    ssize_t n = send(fd, json, strlen(json), 0);
-    close(fd);   /* daemon's v1-reject hits a dead peer */
-    return (n == (ssize_t)strlen(json)) ? 0 : -1;
+    /* daemon's v1-reject hits a dead peer */
+    return fire_and_close_bytes(json, strlen(json));
 }
 
 /* Daemon must still answer a well-behaved client. */
