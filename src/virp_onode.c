@@ -3390,7 +3390,7 @@ static _Thread_local struct {
      * returned stanza shows. Zero = NOT_SENT / UNCAPTURED, which is the
      * truth until the driver has been called. */
     virp_policy_outcome_t outcome;
-    virp_port_mode_t port_mode;
+    virp_port_config_t port_config;
 } policy_call;
 
 /* =========================================================================
@@ -3437,7 +3437,8 @@ static _Thread_local struct {
 static virp_error_t policy_refuse_obs(onode_state_t *state,
                                       const char *device_name,
                                       const char *command,
-                                      const char *why, uid_t client_uid,
+                                      const char *why, const char *detail,
+                                      uid_t client_uid,
                                       uint8_t *out_buf, size_t out_buf_len,
                                       size_t *out_len)
 {
@@ -3452,12 +3453,21 @@ static virp_error_t policy_refuse_obs(onode_state_t *state,
         shown[n++] = (*p < 0x20 || *p == 0x7f) ? '?' : (char)*p;
     shown[n] = '\0';
 
-    char err_msg[512];
-    snprintf(err_msg, sizeof(err_msg),
-             "ERROR: owner policy refused '%s'%s on '%s' (%s%s); nothing "
-             "was dispatched",
-             shown, command[n] ? "..." : "", device_name, why,
-             known ? "" : ", device not served by this node");
+    /* `detail` is set only by the apply-time port check, which refuses
+     * AFTER the daemon itself read the port: the command was not
+     * dispatched, but it is not true that nothing was. */
+    char err_msg[640];
+    if (detail)
+        snprintf(err_msg, sizeof(err_msg),
+                 "ERROR: owner policy refused '%s'%s on '%s' (%s: %s); the "
+                 "command was not dispatched",
+                 shown, command[n] ? "..." : "", device_name, why, detail);
+    else
+        snprintf(err_msg, sizeof(err_msg),
+                 "ERROR: owner policy refused '%s'%s on '%s' (%s%s); nothing "
+                 "was dispatched",
+                 shown, command[n] ? "..." : "", device_name, why,
+                 known ? "" : ", device not served by this node");
 
     fprintf(stderr, "[POLICY] %s uid=%ld device=%s: operation refused "
             "before dispatch\n", why,
@@ -3479,6 +3489,7 @@ static virp_error_t policy_refuse_obs(onode_state_t *state,
             cJSON_AddBoolToObject(o, "device_known", known);
             cJSON_AddStringToObject(o, "refusal_stage", "owner-policy");
             cJSON_AddStringToObject(o, "reason", why);
+            if (detail) cJSON_AddStringToObject(o, "detail", detail);
             cJSON_AddStringToObject(o, "command", command);
             cJSON_AddStringToObject(o, "classified_tier", "UNCLASSIFIED");
             cJSON_AddStringToObject(o, "gate_mode", "ENFORCE");
@@ -3545,7 +3556,7 @@ static virp_error_t policy_driver_execute(const virp_driver_t *drv,
      * confirmed success is ACCEPTED: a restoration is admissible against
      * nothing else (virp_policy_reserve). */
     policy_call.outcome = VIRP_POLICY_NOT_SENT;
-    policy_call.port_mode = VIRP_PORT_MODE_UNCAPTURED;
+    memset(&policy_call.port_config, 0, sizeof(policy_call.port_config));
     if (policy_call.known &&
         !(result->no_dispatch || result->disposition == VIRP_DISPOSITION_NOT_SENT)) {
         policy_call.outcome =
@@ -3554,8 +3565,9 @@ static virp_error_t policy_driver_execute(const virp_driver_t *drv,
         if (policy_call.policy && policy_call.outcome == VIRP_POLICY_ACCEPTED &&
             !result->output_truncated &&
             result->output_len <= sizeof(result->output))
-            policy_call.port_mode = virp_policy_port_mode(&policy_call.action,
-                result->output, result->output_len);
+            virp_policy_port_config(&policy_call.action, result->output,
+                                    result->output_len,
+                                    &policy_call.port_config);
     }
     return err;
 }
@@ -3633,7 +3645,7 @@ virp_error_t onode_execute_obs_ex(onode_state_t *state,
         pthread_mutex_unlock(&state->state_mutex);
         if (virp_policy_finish(policy_call.policy, policy_call.ticket,
                 policy_call.known && err == VIRP_OK && !degraded,
-                policy_call.outcome, policy_call.port_mode))
+                policy_call.outcome, &policy_call.port_config))
             err = VIRP_ERR_ACTION_FORBIDDEN; /* durable pending remains */
     }
     memset(&policy_call, 0, sizeof(policy_call));
@@ -3755,7 +3767,7 @@ static virp_error_t onode_execute_legacy(onode_state_t *state,
      * has already turned away. */
     if (policy_call.refusal)
         return policy_refuse_obs(state, device_name, command,
-                                 policy_call.refusal,
+                                 policy_call.refusal, NULL,
                                  policy_call.refusal_uid,
                                  out_buf, out_buf_len, out_len);
 
@@ -4163,6 +4175,70 @@ static virp_error_t onode_execute_legacy(onode_state_t *state,
                                   gate_obs_tier(gate_tier),
                                   (const uint8_t *)err_msg,
                                   (uint16_t)strlen(err_msg), &state->okey);
+        }
+    }
+
+    /* ── APPLY-TIME PORT CHECK (owner policy, port.access) ────────────
+     *
+     * The reservation bound this change to the port configuration the
+     * principal's approved port.config.read saw. Minutes may have passed
+     * since — an approval was sought and given — and the port may have
+     * been changed out of band. So the daemon itself reads the port
+     * again HERE: under this device's execution lock, after the last
+     * refusal that needs no device, and before the approval is consumed,
+     * before the pre-execution record, before the change is sent.
+     *
+     * If the stanza is not exactly the one that was approved against —
+     * or cannot be read completely — the change is REFUSED: nothing but
+     * the read is sent, the approval is not consumed, the reservation
+     * settles `not_sent`, and the refusal is recorded and signed like any
+     * other owner-policy refusal. No retry; the principal reads the port
+     * again and asks again.
+     *
+     * The read goes straight to the driver. It is not an agent request,
+     * returns nothing to the caller, and writes no observation of its
+     * own; what it found is recorded only when it refuses. */
+    if (policy_call.policy &&
+        strcmp(policy_call.action.operation, "port.access") == 0) {
+        const char *detail = NULL;
+        char read_cmd[160];
+        int rn = snprintf(read_cmd, sizeof(read_cmd),
+                          "show running-config interface %s",
+                          strncmp(policy_call.action.resource, "port:", 5) == 0
+                              ? policy_call.action.resource + 5 : "");
+        /* The read is the catalog's own port.config.read for this port,
+         * in the catalog's canonical spelling — never a command composed
+         * here that the owner's grammar would not itself admit. */
+        virp_policy_action_t ra;
+        virp_exec_result_t *rr = calloc(1, sizeof(*rr));
+        if (!rr || rn < 0 || (size_t)rn >= sizeof(read_cmd) ||
+            virp_policy_classify(state->devices[dev_idx].vendor, read_cmd,
+                                 &ra) != 0 ||
+            strcmp(ra.operation, "port.config.read") != 0 ||
+            strcasecmp(ra.resource, policy_call.action.resource) != 0) {
+            detail = "the port could not be re-read before the change";
+        } else {
+            virp_error_t rerr = drv->execute(conn, ra.command, rr);
+            if (rerr != VIRP_OK || !rr->success || rr->output_truncated ||
+                rr->disposition != VIRP_DISPOSITION_EXECUTED_CONFIRMED ||
+                rr->output_len > sizeof(rr->output))
+                detail = "the port could not be re-read before the change";
+            else if (virp_policy_apply_check(policy_call.policy,
+                         policy_call.ticket, rr->output, rr->output_len) != 0)
+                detail = "port configuration changed since the approved read";
+            if (rerr != VIRP_OK) drop_connection(state, dev_idx);
+        }
+        free(rr);
+        if (detail) {
+            pthread_mutex_unlock(&state->exec_mutex[dev_idx]);
+            fprintf(stderr, "[POLICY] BLACK-13 device=%s: port.access "
+                    "refused at apply — %s%s\n", device_name, detail,
+                    approved ? "; approval NOT consumed" : "");
+            /* policy_call.known is still true and nothing of the change
+             * was dispatched: the reservation settles done / not_sent. */
+            return policy_refuse_obs(state, device_name, command, "BLACK-13",
+                                     detail, client_uid,
+                                     out_buf, out_buf_len, out_len);
         }
     }
 

@@ -62,14 +62,14 @@ static void scope_tests(void) {
     assert(!virp_policy_check(p,1234,&d,"qm destroy 104",&a,&why));
     int64_t id=virp_policy_reserve(p,&a,&why);assert(id>0);
     assert(virp_policy_reserve(p,&a,&why)<0);
-    assert(!virp_policy_finish(p,id,false,VIRP_POLICY_NOT_SENT,VIRP_PORT_MODE_UNCAPTURED));assert(virp_policy_reserve(p,&a,&why)<0);
+    assert(!virp_policy_finish(p,id,false,VIRP_POLICY_NOT_SENT,NULL));assert(virp_policy_reserve(p,&a,&why)<0);
     virp_policy_close(p);p=virp_policy_parse(config,db);assert(p);
     assert(virp_policy_reserve(p,&a,&why)<0); /* restart does not reset quota or uncertainty */
     assert(sqlite3_exec(db,"UPDATE policy_attempts SET state='reconciled'",NULL,NULL,NULL)==SQLITE_OK);
     assert(virp_policy_reserve(p,&a,&why)<0);assert(!strcmp(why,"BLACK-12"));
     assert(!virp_policy_check(p,1234,&d,"uptime",&a,&why));
-    id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,true,VIRP_POLICY_ACCEPTED,VIRP_PORT_MODE_UNCAPTURED));
-    id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,true,VIRP_POLICY_ACCEPTED,VIRP_PORT_MODE_UNCAPTURED));
+    id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,true,VIRP_POLICY_ACCEPTED,NULL));
+    id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,true,VIRP_POLICY_ACCEPTED,NULL));
     assert(virp_policy_reserve(p,&a,&why)<0);
     virp_policy_close(p);sqlite3_close(db);
     const char *profiles[]={"observe","supervised","autonomous"};
@@ -122,10 +122,10 @@ static void containment_tests(void) {
     virp_policy_close(p);sqlite3_close(db);
     db=database();c=replace(config,"\"max_disruptive\":1","\"max_disruptive\":10");p=virp_policy_parse(c,db);free(c);assert(p);
     assert(!virp_policy_check(p,1234,&d,"qm destroy 104",&a,&why));
-    int64_t id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,false,VIRP_POLICY_NOT_SENT,VIRP_PORT_MODE_UNCAPTURED));
+    int64_t id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,false,VIRP_POLICY_NOT_SENT,NULL));
     assert(virp_policy_reserve(p,&a,&why)<0);assert(!strcmp(why,"BLACK-14"));
     /* Read-only diagnosis remains possible while mutation is quarantined. */
-    assert(!virp_policy_check(p,1234,&d,"uptime",&a,&why));id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,true,VIRP_POLICY_ACCEPTED,VIRP_PORT_MODE_UNCAPTURED));
+    assert(!virp_policy_check(p,1234,&d,"uptime",&a,&why));id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,true,VIRP_POLICY_ACCEPTED,NULL));
     virp_policy_close(p);sqlite3_close(db);
     db=database();const char *vlan="{\"version\":1,\"max_calls\":10,\"max_disruptive\":0,\"max_inflight\":1,\"protected\":[],\"principals\":[{\"uid\":1234,\"profile\":\"autonomous\",\"expires\":4102444800,\"rules\":[{\"device_id\":\"0000000000000011\",\"host\":\"127.0.0.1\",\"port\":22,\"vendor\":1,\"operation\":\"port.vlan\",\"resource\":\"port:GigabitEthernet1/0/1\",\"vlan_min\":80,\"vlan_max\":89}]}]}";
     p=virp_policy_parse(vlan,db);assert(p);d.vendor=VIRP_VENDOR_CISCO_IOS;
@@ -173,8 +173,9 @@ static int pt_settle(virp_policy_t *p,uid_t uid,const char *cmd,bool known,virp_
     virp_policy_action_t a;
     if(pt_check(p,uid,cmd,&a,why))return -1;
     int64_t id=virp_policy_reserve(p,&a,why);if(id<=0)return -2;
-    virp_port_mode_t m=output&&outcome==VIRP_POLICY_ACCEPTED?virp_policy_port_mode(&a,output,strlen(output)):VIRP_PORT_MODE_UNCAPTURED;
-    assert(!virp_policy_finish(p,id,known,outcome,m));return 0;
+    virp_port_config_t c;memset(&c,0,sizeof(c));
+    if(output&&outcome==VIRP_POLICY_ACCEPTED)virp_policy_port_config(&a,output,strlen(output),&c);
+    assert(!virp_policy_finish(p,id,known,outcome,&c));return 0;
 }
 /* The device confirmed success (or, with known=false, went silent). */
 static int pt_run(virp_policy_t *p,uid_t uid,const char *cmd,bool known,const char **why) {
@@ -185,6 +186,8 @@ static int pt_run(virp_policy_t *p,uid_t uid,const char *cmd,bool known,const ch
 #define PT_DEFAULT PT_STANZA(" description lab\n switchport access vlan 10\n")
 #define PT_ACCESS  PT_STANZA(" switchport access vlan 10\n switchport mode access\n")
 #define PT_TRUNK   PT_STANZA(" switchport trunk allowed vlan 10,20\n switchport mode trunk\n")
+#define PT_FORWARD "interface Ethernet0/1 switchport mode access"
+#define PT_UNDO    "interface Ethernet0/1 no switchport mode"
 /* The principal's own approved-and-executed port.config.read. */
 static void pt_capture(virp_policy_t *p,uid_t uid,const char *stanza) {
     const char *why;assert(pt_settle(p,uid,PT_CFG,true,VIRP_POLICY_ACCEPTED,stanza,&why)==0);
@@ -194,30 +197,35 @@ static int pt_rows(sqlite3 *db,const char *where) {
     sqlite3_stmt *st=NULL;assert(sqlite3_prepare_v2(db,sql,-1,&st,NULL)==SQLITE_OK);assert(sqlite3_step(st)==SQLITE_ROW);
     int n=sqlite3_column_int(st,0);sqlite3_finalize(st);return n;
 }
-/* An undo that must be refused at reservation: the stated reason, and no
- * journal row (so no dispatch). */
-#define PT_UNDO_REFUSED(p,db,uid,reason) do { \
-    const char *w_=NULL;int before_=pt_rows(db,"operation='port.access.undo'"); \
-    int r_=pt_run(p,uid,"interface Ethernet0/1 no switchport mode",true,&w_); \
-    if(r_!=-2||!w_||strcmp(w_,reason)||pt_rows(db,"operation='port.access.undo'")!=before_){ \
-        fprintf(stderr,"line %d: undo expected refused %s, got rc=%d why=%s\n",__LINE__,reason,r_,w_?w_:"(admitted)");abort();} \
+/* A request that must be refused at reservation: the stated reason, and
+ * no journal row for it (so no dispatch). */
+#define PT_REFUSED(p,db,uid,cmd,op,reason) do { \
+    const char *w_=NULL;int before_=pt_rows(db,"operation='" op "'"); \
+    int r_=pt_run(p,uid,cmd,true,&w_); \
+    if(r_!=-2||!w_||strcmp(w_,reason)||pt_rows(db,"operation='" op "'")!=before_){ \
+        fprintf(stderr,"line %d: %s expected refused %s, got rc=%d why=%s\n",__LINE__,op,reason,r_,w_?w_:"(admitted)");abort();} \
 } while(0)
+#define PT_UNDO_REFUSED(p,db,uid,reason)    PT_REFUSED(p,db,uid,PT_UNDO,"port.access.undo",reason)
+#define PT_FORWARD_REFUSED(p,db,uid,reason) PT_REFUSED(p,db,uid,PT_FORWARD,"port.access",reason)
 
 /*
- * RESTORATION RETURNS THE PORT TO ITS RECORDED PRIOR STATE, and only when
- * the device accepted the change being restored.
+ * THE PORT TRANSACTION AND THE PORT'S RECORDED STATE.
+ *  - a forward change is admitted only when it can be put back: the
+ *    prior state is on record and is one the catalog can return to;
+ *  - a restoration is admitted only for a change the device accepted,
+ *    and only back to the recorded prior state;
+ *  - the configuration bound to the change is re-checked at apply.
  */
 static void port_undo_prior_state_test(void) {
-    const char *forward="interface Ethernet0/1 switchport mode access";
-    const char *undo="interface Ethernet0/1 no switchport mode";
+    const char *forward=PT_FORWARD,*undo=PT_UNDO;
     const char *why;virp_policy_action_t a;
     sqlite3 *db;char *c;virp_policy_t *p;
 #define PT_FRESH() do{db=database();c=port_policy(4102444800LL,0,NULL,NULL);p=virp_policy_parse(c,db);assert(p);free(c);}while(0)
 #define PT_DONE() do{virp_policy_close(p);sqlite3_close(db);}while(0)
 
-    /* 0. The mode parser: one complete stanza for the action's own port. */
+    /* 0. The parser: one complete stanza for the action's own port. */
     PT_FRESH();assert(!pt_check(p,4321,PT_CFG,&a,&why));
-#define MODE(text) virp_policy_port_mode(&a,text,strlen(text))
+#define MODE(text) virp_policy_port_config(&a,text,strlen(text),NULL)
     assert(MODE(PT_DEFAULT)==VIRP_PORT_MODE_DEFAULT);
     assert(MODE(PT_ACCESS)==VIRP_PORT_MODE_ACCESS);
     assert(MODE(PT_TRUNK)==VIRP_PORT_MODE_TRUNK);
@@ -230,20 +238,35 @@ static void port_undo_prior_state_test(void) {
     assert(MODE("interface Ethernet0/1\nend\ninterface Ethernet0/1\n switchport mode trunk\nend\n")==VIRP_PORT_MODE_UNCAPTURED); /* two stanzas */
     assert(MODE("interface Ethernet0/1\n switchport mode access\n switchport mode trunk\nend\n")==VIRP_PORT_MODE_UNCAPTURED);
     assert(MODE("")==VIRP_PORT_MODE_UNCAPTURED);assert(MODE("% Invalid input detected")==VIRP_PORT_MODE_UNCAPTURED);
+    /* The digest covers the stanza and nothing around it. */
+    {
+        virp_port_config_t x,y,z,u;
+        const char *other_banner="SW1#" PT_CFG "\r\nBuilding configuration...\r\n\r\nCurrent configuration : 999 bytes\r\n!\r\n"
+                                 "interface Ethernet0/1\r\n description lab\r\n switchport access vlan 10\r\nend\r\n\r\nSW1#";
+        assert(virp_policy_port_config(&a,PT_DEFAULT,strlen(PT_DEFAULT),&x)==VIRP_PORT_MODE_DEFAULT&&strlen(x.sha256)==64);
+        assert(virp_policy_port_config(&a,other_banner,strlen(other_banner),&y)==VIRP_PORT_MODE_DEFAULT);
+        assert(!strcmp(x.sha256,y.sha256));                                                                    /* same port, same digest */
+        const char *vlan=PT_STANZA(" description lab\n switchport access vlan 11\n");
+        assert(virp_policy_port_config(&a,vlan,strlen(vlan),&z)==VIRP_PORT_MODE_DEFAULT&&strcmp(x.sha256,z.sha256)); /* any line: different */
+        const char *desc=PT_STANZA(" description Lab\n switchport access vlan 10\n");
+        assert(virp_policy_port_config(&a,desc,strlen(desc),&z)==VIRP_PORT_MODE_DEFAULT&&strcmp(x.sha256,z.sha256)); /* case of a payload counts */
+        assert(virp_policy_port_config(&a,"interface Ethernet0/1\n",22,&u)==VIRP_PORT_MODE_UNCAPTURED&&!u.sha256[0]);
+    }
     assert(!pt_check(p,4321,"show interfaces Ethernet0/1 switchport",&a,&why));
     assert(MODE(PT_DEFAULT)==VIRP_PORT_MODE_UNCAPTURED);                                                        /* only a port.config.read captures */
 #undef MODE
     PT_DONE();
 
-    /* 1. The journal records what the device did, and binds the prior mode
-     * to the forward attempt. */
+    /* 1. The journal records what the device did, and binds the prior
+     * state to the forward attempt. */
     PT_FRESH();
     pt_capture(p,4321,PT_DEFAULT);
-    assert(pt_rows(db,"operation='port.config.read' AND state='done' AND outcome='accepted' AND port_mode='default'")==1);
+    assert(pt_rows(db,"operation='port.config.read' AND state='done' AND outcome='accepted' AND port_mode='default' AND length(port_config_sha256)=64")==1);
     assert(pt_run(p,4321,forward,true,&why)==0);
-    assert(pt_rows(db,"operation='port.access' AND state='done' AND outcome='accepted' AND port_mode='default'")==1);
+    assert(pt_rows(db,"operation='port.access' AND state='done' AND outcome='accepted' AND port_mode='default' AND "
+                      "port_config_sha256=(SELECT port_config_sha256 FROM policy_attempts WHERE operation='port.config.read')")==1);
     assert(pt_run(p,4321,undo,true,&why)==0);                                           /* prior default: `no switchport mode` restores it */
-    assert(pt_rows(db,"operation='port.access.undo' AND outcome='accepted'")==1);
+    assert(pt_rows(db,"operation='port.access.undo' AND outcome='accepted' AND port_mode IS NULL")==1);
     PT_UNDO_REFUSED(p,db,4321,"BLACK-05");                                              /* once */
     PT_DONE();
 
@@ -257,7 +280,7 @@ static void port_undo_prior_state_test(void) {
     assert(pt_settle(p,4321,forward,true,VIRP_POLICY_NOT_SENT,NULL,&why)==0);            /* NOT_SENT */
     assert(pt_rows(db,"operation='port.access' AND state='done' AND outcome='not_sent'")==1);
     PT_UNDO_REFUSED(p,db,4321,"BLACK-05");
-    /* A forward that did not happen does not spend the capture: the next
+    /* A forward that did not happen does not spend the read: the next
      * one, accepted, is restorable to the same recorded prior state. */
     assert(pt_run(p,4321,forward,true,&why)==0);
     assert(pt_run(p,4321,undo,true,&why)==0);
@@ -270,8 +293,9 @@ static void port_undo_prior_state_test(void) {
     PT_DONE();
 
     /* 3. FORWARD ON AN ALREADY-ACCESS PORT, THEN UNDO: refused. The change
-     * altered nothing; `no switchport mode` would take the port somewhere
-     * it has never been. */
+     * is admitted (it alters nothing, so nothing needs restoring), and
+     * `no switchport mode` would take the port somewhere it has never
+     * been. */
     PT_FRESH();
     pt_capture(p,4321,PT_ACCESS);
     assert(pt_run(p,4321,forward,true,&why)==0);
@@ -279,65 +303,57 @@ static void port_undo_prior_state_test(void) {
     PT_UNDO_REFUSED(p,db,4321,"BLACK-05");
     PT_DONE();
 
-    /* 4. PRIOR TRUNK: refused as inexpressible. The catalog has no
-     * operation that puts a port back into trunk (or dynamic, or routed)
-     * mode, and the platform default is not that state. */
+    /* 4. PRIOR TRUNK (or dynamic, or routed): the FORWARD is refused. The
+     * catalog has no operation that puts such a port back, so the change
+     * could not be undone — and with no change, there is no undo. */
     static const char *inexpressible[]={PT_TRUNK,PT_STANZA(" switchport mode dynamic auto\n"),PT_STANZA(" no switchport\n")};
-    static const char *bound[]={"trunk","other","other"};
     for(size_t i=0;i<3;i++){
         PT_FRESH();
         pt_capture(p,4321,inexpressible[i]);
-        assert(pt_run(p,4321,forward,true,&why)==0);
-        char w[96];snprintf(w,sizeof(w),"operation='port.access' AND port_mode='%s'",bound[i]);assert(pt_rows(db,w)==1);
-        PT_UNDO_REFUSED(p,db,4321,"BLACK-13");
+        PT_FORWARD_REFUSED(p,db,4321,"BLACK-13");
+        PT_UNDO_REFUSED(p,db,4321,"BLACK-05");
         PT_DONE();
     }
 
-    /* 5. PRIOR STATE NOT CAPTURED: refused. */
+    /* 5. PRIOR STATE UNKNOWN: the forward is refused. */
     PT_FRESH();                                                                          /* no config read at all */
-    assert(pt_run(p,4321,forward,true,&why)==0);
-    assert(pt_rows(db,"operation='port.access' AND port_mode IS NULL")==1);
-    PT_UNDO_REFUSED(p,db,4321,"BLACK-13");
+    PT_FORWARD_REFUSED(p,db,4321,"BLACK-13");
+    PT_UNDO_REFUSED(p,db,4321,"BLACK-05");
+    pt_capture(p,1234,PT_DEFAULT);                                                       /* another principal's read is not this one's */
+    PT_FORWARD_REFUSED(p,db,4321,"BLACK-13");
+    assert(pt_settle(p,4321,PT_CFG,true,VIRP_POLICY_REJECTED,PT_DEFAULT,&why)==0);       /* a read the device rejected recorded nothing */
+    PT_FORWARD_REFUSED(p,db,4321,"BLACK-13");
+    pt_capture(p,4321,"interface Ethernet0/1\n description lab\n");                      /* nor a truncated stanza */
+    PT_FORWARD_REFUSED(p,db,4321,"BLACK-13");
     PT_DONE();
-    PT_FRESH();                                                                          /* another principal's read is not this one's capture */
-    pt_capture(p,1234,PT_DEFAULT);
-    assert(pt_run(p,4321,forward,true,&why)==0);PT_UNDO_REFUSED(p,db,4321,"BLACK-13");
-    PT_DONE();
-    PT_FRESH();                                                                          /* a read the device rejected captured nothing */
-    assert(pt_settle(p,4321,PT_CFG,true,VIRP_POLICY_REJECTED,PT_DEFAULT,&why)==0);
-    assert(pt_run(p,4321,forward,true,&why)==0);PT_UNDO_REFUSED(p,db,4321,"BLACK-13");
-    PT_DONE();
-    PT_FRESH();                                                                          /* nor an uncertain one */
+    PT_FRESH();                                                                          /* nor an uncertain read */
     assert(pt_settle(p,4321,PT_CFG,false,VIRP_POLICY_ACCEPTED,PT_DEFAULT,&why)==0);
-    assert(pt_run(p,4321,forward,true,&why)==0);PT_UNDO_REFUSED(p,db,4321,"BLACK-13");
+    PT_FORWARD_REFUSED(p,db,4321,"BLACK-13");
     PT_DONE();
-    PT_FRESH();                                                                          /* nor a truncated stanza */
-    pt_capture(p,4321,"interface Ethernet0/1\n description lab\n");
-    assert(pt_run(p,4321,forward,true,&why)==0);PT_UNDO_REFUSED(p,db,4321,"BLACK-13");
+    PT_FRESH();                                                                          /* a mode with no stanza digest (a pre-digest row) */
+    pt_capture(p,4321,PT_DEFAULT);
+    assert(sqlite3_exec(db,"UPDATE policy_attempts SET port_config_sha256=NULL",NULL,NULL,NULL)==SQLITE_OK);
+    PT_FORWARD_REFUSED(p,db,4321,"BLACK-13");
     PT_DONE();
-    PT_FRESH();                                                                          /* a capture from BEFORE an earlier transaction is stale */
+    PT_FRESH();                                                                          /* a read from BEFORE an earlier transaction is stale */
     pt_capture(p,4321,PT_DEFAULT);
     assert(pt_run(p,4321,forward,true,&why)==0);assert(pt_run(p,4321,undo,true,&why)==0);
-    assert(pt_run(p,4321,forward,true,&why)==0);                                         /* no fresh read */
-    PT_UNDO_REFUSED(p,db,4321,"BLACK-13");
-    PT_DONE();
-    PT_FRESH();                                                                          /* ...and one from before another principal's change */
-    pt_capture(p,1234,PT_DEFAULT);pt_capture(p,4321,PT_DEFAULT);
-    assert(pt_run(p,4321,forward,true,&why)==0);
-    assert(pt_run(p,1234,forward,true,&why)==0);                                         /* 1234's own read predates 4321's change */
-    assert(pt_rows(db,"uid=1234 AND operation='port.access' AND port_mode IS NULL")==1);
-    PT_UNDO_REFUSED(p,db,1234,"BLACK-13");                                              /* 1234 has no record of the state it changed */
-    PT_UNDO_REFUSED(p,db,4321,"BLACK-05");                                              /* and the latest change is no longer 4321's */
+    PT_FORWARD_REFUSED(p,db,4321,"BLACK-13");                                           /* no fresh read */
+    pt_capture(p,4321,PT_DEFAULT);assert(pt_run(p,4321,forward,true,&why)==0);           /* with one: admitted */
     PT_DONE();
 
-    /* 6. Repeating the change does not overwrite the recorded prior state:
-     * the second forward (port now access) still restores to the first
-     * forward's recorded default. */
+    /* 6. ONE OUTSTANDING CHANGE PER PORT. While an accepted forward has
+     * not been restored, another — by the same principal or anyone else —
+     * is refused: it would change nothing, and would leave the first
+     * one's restoration with nothing to bind to. */
     PT_FRESH();
-    pt_capture(p,4321,PT_DEFAULT);assert(pt_run(p,4321,forward,true,&why)==0);
-    pt_capture(p,4321,PT_ACCESS);assert(pt_run(p,4321,forward,true,&why)==0);
-    assert(pt_rows(db,"operation='port.access' AND port_mode='default'")==2);
-    assert(pt_run(p,4321,undo,true,&why)==0);
+    pt_capture(p,1234,PT_DEFAULT);pt_capture(p,4321,PT_DEFAULT);
+    assert(pt_run(p,4321,forward,true,&why)==0);
+    pt_capture(p,4321,PT_ACCESS);pt_capture(p,1234,PT_ACCESS);                           /* fresh reads do not change that */
+    PT_FORWARD_REFUSED(p,db,4321,"BLACK-13");
+    PT_FORWARD_REFUSED(p,db,1234,"BLACK-13");
+    PT_UNDO_REFUSED(p,db,1234,"BLACK-05");                                              /* not 1234's change */
+    assert(pt_run(p,4321,undo,true,&why)==0);                                            /* 4321 restores its own, to the recorded default */
     PT_UNDO_REFUSED(p,db,4321,"BLACK-05");
     PT_DONE();
 
@@ -369,11 +385,37 @@ static void port_undo_prior_state_test(void) {
       "INSERT INTO policy_attempts(uid,device_id,operation,resource,command,policy_hash,state,created)"
       " VALUES(4321,17,'port.access','port:Ethernet0/1','interface Ethernet0/1 switchport mode access','x','done',1);",NULL,NULL,NULL)==SQLITE_OK);
     c=port_policy(4102444800LL,0,NULL,NULL);p=virp_policy_parse(c,db);assert(p);free(c);
-    assert(pt_rows(db,"outcome IS NULL AND port_mode IS NULL")==1);
+    assert(pt_rows(db,"outcome IS NULL AND port_mode IS NULL AND port_config_sha256 IS NULL")==1);
     PT_UNDO_REFUSED(p,db,4321,"BLACK-05");
     assert(sqlite3_exec(db,"UPDATE policy_attempts SET outcome='maybe'",NULL,NULL,NULL)!=SQLITE_OK);
     assert(sqlite3_exec(db,"UPDATE policy_attempts SET port_mode='hybrid'",NULL,NULL,NULL)!=SQLITE_OK);
+    assert(sqlite3_exec(db,"UPDATE policy_attempts SET port_config_sha256='abc'",NULL,NULL,NULL)!=SQLITE_OK);
     pt_capture(p,4321,PT_DEFAULT);assert(pt_run(p,4321,forward,true,&why)==0);assert(pt_run(p,4321,undo,true,&why)==0);
+    PT_DONE();
+
+    /* 9. APPLY-TIME CHECK. The dispatcher re-reads the port just before it
+     * sends the change; only the configuration the change was bound to
+     * passes. */
+    PT_FRESH();
+    pt_capture(p,4321,PT_DEFAULT);
+    assert(!pt_check(p,4321,forward,&a,&why));
+    int64_t id=virp_policy_reserve(p,&a,&why);assert(id>0);
+#define APPLY(text) virp_policy_apply_check(p,id,text,strlen(text))
+    assert(APPLY(PT_DEFAULT)==0);                                                        /* unchanged */
+    assert(APPLY("interface Ethernet0/1\r\n description lab\r\n switchport access vlan 10\r\nend\r\n")==0); /* same stanza, other framing */
+    assert(APPLY(PT_STANZA(" description lab\n switchport access vlan 11\n"))==-1);      /* a line changed */
+    assert(APPLY(PT_STANZA(" description lab\n switchport access vlan 10\n shutdown\n"))==-1); /* a line added */
+    assert(APPLY(PT_ACCESS)==-1);assert(APPLY(PT_TRUNK)==-1);                            /* the mode changed */
+    assert(APPLY("interface Ethernet0/1\n description lab\n switchport access vlan 10\n")==-1); /* incomplete read */
+    assert(APPLY("")==-1);assert(APPLY("% Invalid input detected")==-1);
+    assert(virp_policy_apply_check(p,id+1000,PT_DEFAULT,strlen(PT_DEFAULT))==-1);        /* not a reservation */
+    assert(virp_policy_apply_check(p,id,NULL,0)==-1);
+    assert(!virp_policy_finish(p,id,true,VIRP_POLICY_ACCEPTED,NULL));
+    assert(APPLY(PT_DEFAULT)==-1);                                                       /* settled: no longer a pending change */
+    assert(!pt_check(p,4321,undo,&a,&why));id=virp_policy_reserve(p,&a,&why);assert(id>0);
+    assert(APPLY(PT_DEFAULT)==-1);                                                       /* only port.access is checked this way */
+    assert(!virp_policy_finish(p,id,true,VIRP_POLICY_ACCEPTED,NULL));
+#undef APPLY
     PT_DONE();
 #undef PT_FRESH
 #undef PT_DONE
@@ -553,12 +595,12 @@ static void unknown_read_test(void) {
     sqlite3 *db=database();virp_policy_t *p=virp_policy_parse(config,db);assert(p);
     virp_device_t d={.vendor=VIRP_VENDOR_PROXMOX,.device_id=17,.port=22,.enabled=true};strcpy(d.host,"127.0.0.1");
     virp_policy_action_t a;const char *why;
-    assert(!virp_policy_check(p,1234,&d,"uptime",&a,&why));int64_t id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,false,VIRP_POLICY_NOT_SENT,VIRP_PORT_MODE_UNCAPTURED));
-    assert(!virp_policy_check(p,1234,&d,"qm destroy 104",&a,&why));id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,false,VIRP_POLICY_NOT_SENT,VIRP_PORT_MODE_UNCAPTURED));
+    assert(!virp_policy_check(p,1234,&d,"uptime",&a,&why));int64_t id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,false,VIRP_POLICY_NOT_SENT,NULL));
+    assert(!virp_policy_check(p,1234,&d,"qm destroy 104",&a,&why));id=virp_policy_reserve(p,&a,&why);assert(id>0);assert(!virp_policy_finish(p,id,false,VIRP_POLICY_NOT_SENT,NULL));
     sqlite3_stmt *st=NULL;assert(sqlite3_prepare_v2(db,"SELECT COUNT(*) FROM policy_attempts WHERE state='unknown'",-1,&st,NULL)==SQLITE_OK);assert(sqlite3_step(st)==SQLITE_ROW&&sqlite3_column_int(st,0)==2);sqlite3_finalize(st);
     virp_policy_close(p);sqlite3_close(db);
 }
 int main(void) {
     classify_tests();scope_tests();race_tests();malformed_tests();stop_clock_failure_tests();containment_tests();crash_journal_test();collector_tests();unknown_read_test();port_transaction_test();port_undo_prior_state_test();
-    puts("PASS policy: closed grammar, identity/target scope, profiles, protected resources, quotas, concurrency, restart, STOP, uncertainty and storage failure; port transaction vocabulary, preflight, journal-bound restoration and expiry; restoration only of a device-accepted change, to the recorded prior port state");return 0;
+    puts("PASS policy: closed grammar, identity/target scope, profiles, protected resources, quotas, concurrency, restart, STOP, uncertainty and storage failure; port transaction vocabulary, preflight, journal-bound restoration and expiry; a forward change only when the prior port state is on record and restorable; restoration only of a device-accepted change, to that state; apply-time configuration check");return 0;
 }

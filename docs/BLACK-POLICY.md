@@ -128,45 +128,63 @@ catalog now covers the whole transaction, and nothing wider.
   reconciles one, `owner.py reconcile --attempt N --outcome accepted`
   records what the owner established on the device. Reconciled without
   `--outcome`, a change is released but is never restorable.
-- **Restoration returns the port to its recorded prior state, not to the
-  platform default** (2026-12-11). `no switchport mode` puts a port in
-  the platform default mode. That is a restoration only if the port was
-  in that mode before the change. So:
-  - When a `port.config.read` is accepted, the daemon reads the port's
-    configured mode from the returned stanza and records it on that
-    attempt (`policy_attempts.port_mode`): `default` (no
-    `switchport mode` line), `access`, `trunk`, or `other` (dynamic, or
-    routed with `no switchport`). It records nothing unless the body is
-    exactly one complete stanza — `interface PORT` … `end` — for that
-    port with at most one mode statement; a truncated, rejected or
-    uncertain read captures nothing.
-  - When a `port.access` is reserved, the journal binds the prior mode to
-    it, in the same transaction: the mode from this principal's own most
-    recent captured read of that port, provided the read is newer than
-    anything in the journal that could have changed the port's mode
-    since (a forward or restoration on the port that may have taken
-    effect, or a reboot of the device). A second `port.access` by the
-    same principal on a port it has not yet restored keeps the first
-    one's recorded prior mode. With no qualifying read the change still
-    runs, bound to nothing.
-  - `port.access.undo` is then admitted only for prior mode `default`:
+- **A change is admitted only if it can be put back, and restoration
+  returns the port to its recorded prior state** (2026-12-11).
+  `no switchport mode` puts a port in the platform default mode. That is
+  a restoration only if the port was in that mode before the change. So:
+  - **The read is recorded.** When a `port.config.read` is accepted, the
+    daemon records on that attempt the port's configured mode
+    (`policy_attempts.port_mode`: `default` — no `switchport mode` line —
+    `access`, `trunk`, or `other` for dynamic or routed) and a SHA-256 of
+    the stanza itself (`port_config_sha256`: the lines from
+    `interface PORT` through `end`, each trimmed). It records nothing
+    unless the body is exactly one complete stanza for that port with at
+    most one mode statement; a truncated, rejected or uncertain read
+    records nothing.
+  - **The change is bound to the read, or refused.** `port.access` is
+    reserved only when this principal's own recorded read of the port is
+    newer than anything in the journal that could have changed the
+    port's mode since (a forward or restoration that may have taken
+    effect, a reboot of the device), and shows a state the catalog can
+    return to. The read's mode and digest are bound to the attempt in
+    the same transaction.
 
-    | Recorded prior mode | Restoration | Reason |
-    |---------------------|-------------|--------|
-    | `default` | admitted, once | — |
-    | `access` | refused | BLACK-05: the change altered nothing; there is nothing to restore |
-    | `trunk`, `other` | refused | BLACK-13: the catalog has no operation that expresses that state |
-    | not captured | refused | BLACK-13: where the port was is not on record |
+    | Recorded prior state | `port.access` | `port.access.undo` afterwards |
+    |----------------------|---------------|-------------------------------|
+    | `default` | admitted | admitted, once |
+    | `access` | admitted (it changes nothing) | refused, BLACK-05: nothing to restore |
+    | `trunk`, `other` | **refused**, BLACK-13: the change could not be undone | — |
+    | not on record | **refused**, BLACK-13 | — |
 
-  Every refusal is before dispatch; the port is left as it stands. Limits,
-  stated plainly: the prior mode is what the device's running-config
-  showed at the time of the read, and the journal only knows about
-  changes made through this daemon. A change made out of band between
-  the read and the forward is not detected, and there is no maximum age
-  for the read. A port whose prior mode was `trunk` or `other`, or was
-  never read, cannot be put back by an agent after `port.access`; the
-  owner must do it. Only the mode is recorded and restored — not VLANs
-  or any other line of the port's configuration.
+  - **One outstanding change per port.** While an accepted `port.access`
+    has not been restored, another on the same port — by the same
+    principal or any other — is refused (BLACK-13). It would change
+    nothing and would leave the first one's restoration unbound.
+  - **The port is read again at apply.** Immediately before it sends the
+    change — under the device's execution lock, after approval, before
+    the approval is consumed — the daemon itself runs the catalog's
+    `port.config.read` for the port and compares the stanza digest with
+    the one bound to the attempt. If the port's configuration differs in
+    any line, or the read cannot be completed, the change is not sent:
+    the attempt settles `not_sent`, the refusal is a signed ERROR
+    observation (`BLACK-13: port configuration changed since the approved
+    read`) with a `gate_rejection` on the chain, and the principal must
+    read the port again and ask again. This closes the window between the
+    approved read and the change for anything visible in the port's
+    stanza.
+
+  Limits, stated plainly. The apply-time read and the change are two
+  commands on one session, not one atomic device operation: a change made
+  on the device between them is not detected. Only what
+  `show running-config interface PORT` shows is compared. The daemon's
+  own apply-time read is not returned to the caller and writes no
+  observation of its own; it is recorded only when it refuses. The
+  approved path of the apply-time refusal (approval left unconsumed) is
+  by construction — the check sits before the consume — and is exercised
+  only without an approval ceremony (`test-port-undo-daemon`). Only the
+  mode is restored: `port.access.undo` does not put back VLANs or any
+  other line. A port whose prior mode was `trunk` or `other` cannot be
+  changed through this catalog at all.
 - **Approval per rule.** A rule may set `"require_approval": true`. The
   gate ceiling for that operation is then held one tier below it, so the
   gate files a proposal and the operation runs only as an approved apply.
@@ -183,12 +201,13 @@ catalog now covers the whole transaction, and nothing wider.
   consumer's job (the Cage does it). `accepted` means the driver reported
   a confirmed success for the command; it is the device's answer, not an
   independent check that the configuration took effect.
-- **Journal columns.** `outcome` and `port_mode` are additive, nullable
-  columns of `policy_attempts`. A journal created before them gains both
-  the first time this daemon opens it; rows already there keep NULL in
-  both, so a `port.access` made before the upgrade is not restorable by
-  an agent. The previous binary's statements name neither column, so a
-  rollback to it still opens the upgraded journal.
+- **Journal columns.** `outcome`, `port_mode` and `port_config_sha256`
+  are additive, nullable columns of `policy_attempts`. A journal created
+  before them gains all three the first time this daemon opens it; rows
+  already there keep NULL, so a `port.access` made before the upgrade is
+  not restorable by an agent, and a `port.config.read` made before it
+  does not admit a change. The previous binary's statements name none of
+  the columns, so a rollback to it still opens the upgraded journal.
 
 VM forms are accepted only for Linux/Proxmox, with canonical decimal IDs >=100
 and no extra options. Cisco physical ports currently accept full `Ethernet` and

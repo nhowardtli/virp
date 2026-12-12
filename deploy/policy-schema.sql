@@ -17,7 +17,10 @@ CREATE TABLE policy_attempts (
  outcome TEXT CHECK(outcome IS NULL OR outcome IN('accepted','rejected','not_sent')),
  -- port.config.read: the switchport mode that read observed.
  -- port.access: the port's PRIOR mode, bound at reservation from that read.
- port_mode TEXT CHECK(port_mode IS NULL OR port_mode IN('default','access','trunk','other'))
+ port_mode TEXT CHECK(port_mode IS NULL OR port_mode IN('default','access','trunk','other')),
+ -- SHA-256 of the port's config stanza: as read (port.config.read), or as
+ -- bound to the change (port.access) and re-checked on the device at apply.
+ port_config_sha256 TEXT CHECK(port_config_sha256 IS NULL OR length(port_config_sha256)=64)
 );
 CREATE TABLE policy_owner_events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER NOT NULL,

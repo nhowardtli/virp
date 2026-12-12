@@ -10,11 +10,18 @@
  *
  *   A. device REJECTS the forward change      -> undo refused
  *   B. forward never SENT                     -> undo refused
- *   C. port ALREADY in access mode            -> undo refused
- *   D. port was a TRUNK                       -> undo refused (inexpressible)
- *   E. prior state never read                 -> undo refused
+ *   C. port ALREADY in access mode            -> forward runs (changes
+ *                                                nothing); undo refused
+ *   D. port was a TRUNK                       -> FORWARD refused: it could
+ *                                                not be undone
+ *   E. prior state never read                 -> FORWARD refused
  *   F. prior state default, change accepted   -> undo runs once, port is
  *                                                back where it was
+ *   G. port CHANGED after the approved read   -> forward refused at apply:
+ *                                                the daemon re-reads the
+ *                                                port, sees a different
+ *                                                stanza, sends no change
+ *   H. the apply-time re-read fails           -> forward refused
  *
  * The switch is an in-memory driver. The policy is attached through the
  * embedder API (virp_policy_parse): filesystem custody is not exercised,
@@ -50,7 +57,10 @@ static int sw_mode;
 static int sw_writes;        /* configuration lines the switch APPLIED */
 static int sw_dispatches;    /* commands that reached the switch at all */
 static int sw_reject_next;   /* the switch refuses the next config line */
-static int sw_unsent_next;   /* the next command provably never leaves */
+static int sw_unsent_next;   /* the next CONFIG line provably never leaves */
+static int sw_vlan = 10;     /* the port's access VLAN (a line of its stanza) */
+static int sw_reads;         /* `show running-config interface` reads served */
+static int sw_read_fail_next;/* the next such read fails on the device */
 static int failures;
 static char g_dir[64];
 
@@ -65,7 +75,8 @@ static virp_error_t fx_execute(virp_conn_t *c, const char *cmd, virp_exec_result
 {
     (void)c;
     memset(r, 0, sizeof(*r));
-    if (sw_unsent_next) {
+    int config = !strncmp(cmd, "interface ", 10);
+    if (config && sw_unsent_next) {
         sw_unsent_next = 0;
         r->no_dispatch = true;
         r->disposition = VIRP_DISPOSITION_NOT_SENT;
@@ -73,7 +84,13 @@ static virp_error_t fx_execute(virp_conn_t *c, const char *cmd, virp_exec_result
         return VIRP_OK;
     }
     sw_dispatches++;
-    int config = !strncmp(cmd, "interface ", 10);
+    if (!strcmp(cmd, CFG) && sw_read_fail_next) {
+        sw_read_fail_next = 0;
+        r->exit_code_trusted = true;
+        r->disposition = VIRP_DISPOSITION_EXECUTED_FAILED;
+        snprintf(r->error_msg, sizeof(r->error_msg), "device did not return the stanza");
+        return VIRP_OK;
+    }
     if (config && sw_reject_next) {
         sw_reject_next = 0;
         r->output_len = (size_t)snprintf(r->output, sizeof(r->output),
@@ -84,9 +101,11 @@ static virp_error_t fx_execute(virp_conn_t *c, const char *cmd, virp_exec_result
         return VIRP_OK;
     }
     if (!strcmp(cmd, CFG)) {
+        sw_reads++;
         r->output_len = (size_t)snprintf(r->output, sizeof(r->output),
-            "sw1#%s\nBuilding configuration...\n\nCurrent configuration : 80 bytes\n!\n"
-            "interface " PORT "\n description lab\n%send\n", cmd,
+            "sw1#%s\nBuilding configuration...\n\nCurrent configuration : %d bytes\n!\n"
+            "interface " PORT "\n description lab\n switchport access vlan %d\n%send\n", cmd,
+            80 + sw_reads, sw_vlan,
             sw_mode == M_ACCESS ? " switchport mode access\n" :
             sw_mode == M_TRUNK  ? " switchport trunk allowed vlan 10,20\n switchport mode trunk\n" : "");
     } else if (!strcmp(cmd, FORWARD)) {
@@ -126,6 +145,7 @@ static int node_open(node_t *n, const char *tag, int mode)
     snprintf(journal, sizeof(journal), "%s/%s-policy.db", g_dir, tag);
     snprintf(sock, sizeof(sock), "%s/%s.sock", g_dir, tag);
     sw_mode = mode; sw_writes = sw_dispatches = sw_reject_next = sw_unsent_next = 0;
+    sw_vlan = 10; sw_reads = sw_read_fail_next = 0;
 
     if (onode_init(&n->st, 17, NULL, sock) != VIRP_OK) return -1;
     n->st.ctx = virp_context_new();
@@ -212,6 +232,21 @@ static void undo_refused(node_t *n, const char *what)
     CHECK(rows(n, "operation='port.access.undo'") == 0, "no restoration in the journal");
 }
 
+/* A forward that must be refused BEFORE the change is sent. `reads` is
+ * how many times the daemon may read the port on the way to refusing:
+ * 0 when the journal alone refuses, 1 when the apply-time re-read does. */
+static void forward_refused(node_t *n, const char *what, int reads)
+{
+    int d0 = sw_dispatches, w0 = sw_writes, m0 = sw_mode;
+    int a0 = rows(n, "operation='port.access' AND outcome='accepted'");
+    int ok = run(n, FORWARD);
+    printf("      forward %s: %s, dispatched=%d\n", what, ok ? "EXECUTED" : "refused", sw_dispatches - d0);
+    CHECK(!ok, "forward is not reported as executed");
+    CHECK(sw_writes == w0 && sw_mode == m0, "the change never reached the switch");
+    CHECK(sw_dispatches == d0 + reads, "nothing beyond the expected read was sent");
+    CHECK(rows(n, "operation='port.access' AND outcome='accepted'") == a0, "no new accepted change in the journal");
+}
+
 static void case_rejected(void)
 {
     printf("  [A] the switch REJECTS the forward change (EXECUTED_FAILED)\n");
@@ -248,8 +283,9 @@ static void case_already_access(void)
     node_t n;
     if (node_open(&n, "c", M_ACCESS)) { CHECK(0, "node_open"); return; }
     CHECK(run(&n, CFG), "prior state read");
-    CHECK(rows(&n, "operation='port.config.read' AND outcome='accepted' AND port_mode='access'") == 1,
-          "journal: the read recorded mode access");
+    CHECK(rows(&n, "operation='port.config.read' AND outcome='accepted' AND port_mode='access' "
+                   "AND length(port_config_sha256)=64") == 1,
+          "journal: the read recorded mode access and the stanza digest");
     CHECK(run(&n, FORWARD), "forward accepted by the switch");
     CHECK(rows(&n, "operation='port.access' AND outcome='accepted' AND port_mode='access'") == 1,
           "journal: prior mode access bound to the forward");
@@ -264,10 +300,12 @@ static void case_trunk(void)
     node_t n;
     if (node_open(&n, "d", M_TRUNK)) { CHECK(0, "node_open"); return; }
     CHECK(run(&n, CFG), "prior state read");
-    CHECK(run(&n, FORWARD), "forward accepted by the switch");
-    CHECK(rows(&n, "operation='port.access' AND outcome='accepted' AND port_mode='trunk'") == 1,
-          "journal: prior mode trunk bound to the forward");
-    undo_refused(&n, "with prior mode trunk");
+    CHECK(rows(&n, "operation='port.config.read' AND outcome='accepted' AND port_mode='trunk'") == 1,
+          "journal: the read recorded mode trunk");
+    forward_refused(&n, "on a trunk port", 0);
+    CHECK(rows(&n, "operation='port.access'") == 0, "no forward reserved at all");
+    CHECK(sw_mode == M_TRUNK, "the port is still a trunk");
+    undo_refused(&n, "with nothing changed");
     node_close(&n);
 }
 
@@ -276,10 +314,9 @@ static void case_uncaptured(void)
     printf("  [E] the prior state was never read\n");
     node_t n;
     if (node_open(&n, "e", M_DEFAULT)) { CHECK(0, "node_open"); return; }
-    CHECK(run(&n, FORWARD), "forward accepted by the switch");
-    CHECK(rows(&n, "operation='port.access' AND outcome='accepted' AND port_mode IS NULL") == 1,
-          "journal: no prior mode bound");
-    undo_refused(&n, "with no recorded prior state");
+    forward_refused(&n, "with no recorded prior state", 0);
+    CHECK(rows(&n, "operation='port.access'") == 0, "no forward reserved at all");
+    undo_refused(&n, "with nothing changed");
     node_close(&n);
 }
 
@@ -289,12 +326,69 @@ static void case_restorable(void)
     node_t n;
     if (node_open(&n, "f", M_DEFAULT)) { CHECK(0, "node_open"); return; }
     CHECK(run(&n, CFG), "prior state read");
-    CHECK(run(&n, FORWARD) && sw_mode == M_ACCESS, "forward applied");
-    CHECK(rows(&n, "operation='port.access' AND outcome='accepted' AND port_mode='default'") == 1,
-          "journal: prior mode default bound to the forward");
-    CHECK(run(&n, UNDO) && sw_mode == M_DEFAULT && sw_writes == 2, "undo runs and the port is back at its prior state");
     int d0 = sw_dispatches;
+    CHECK(run(&n, FORWARD) && sw_mode == M_ACCESS, "forward applied");
+    CHECK(sw_dispatches == d0 + 2 && sw_reads == 2,
+          "the daemon re-read the port, then sent the change: two dispatches");
+    CHECK(rows(&n, "operation='port.access' AND outcome='accepted' AND port_mode='default' AND "
+                   "port_config_sha256=(SELECT port_config_sha256 FROM policy_attempts "
+                   "WHERE operation='port.config.read')") == 1,
+          "journal: prior mode default and the read's digest bound to the forward");
+    forward_refused(&n, "while that change is outstanding", 0);
+    CHECK(run(&n, UNDO) && sw_mode == M_DEFAULT && sw_writes == 2, "undo runs and the port is back at its prior state");
+    d0 = sw_dispatches;
     CHECK(!run(&n, UNDO) && sw_dispatches == d0, "a second undo is refused before dispatch");
+    node_close(&n);
+}
+
+static void case_changed_since_read(void)
+{
+    printf("  [G] the port CHANGES between the approved read and the apply\n");
+    node_t n;
+    if (node_open(&n, "g", M_DEFAULT)) { CHECK(0, "node_open"); return; }
+    CHECK(run(&n, CFG), "prior state read (access vlan 10)");
+    sw_vlan = 20;                                   /* out of band, not through this daemon */
+    forward_refused(&n, "after an out-of-band change", 1);
+    CHECK(sw_reads == 2, "the daemon read the port again at apply");
+    CHECK(rows(&n, "operation='port.access' AND state='done' AND outcome='not_sent'") == 1,
+          "journal: the forward settled NOT SENT");
+    CHECK(rows(&n, "state IN ('pending','unknown')") == 0, "nothing left pending or uncertain");
+    {
+        sqlite3_stmt *st = NULL; int c = -1;
+        if (sqlite3_prepare_v2(n.st.chain.db, "SELECT COUNT(*) FROM chain_entries e JOIN artifacts a "
+                "ON a.artifact_hash = e.artifact_hash WHERE e.artifact_type = 'gate_rejection' AND "
+                "a.artifact_content LIKE '%port configuration changed since the approved read%'",
+                -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) c = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+        CHECK(c == 1, "chain: the refusal and its reason are recorded");
+    }
+    undo_refused(&n, "after a change that was never sent");
+
+    /* The mode itself changing is the same refusal. */
+    sw_vlan = 10; sw_mode = M_TRUNK;
+    forward_refused(&n, "after the port became a trunk", 1);
+    sw_mode = M_DEFAULT;
+
+    /* A FRESH read of the port as it now stands is what admits the change. */
+    sw_vlan = 20;
+    forward_refused(&n, "still citing the old read", 1);
+    CHECK(run(&n, CFG), "port read again");
+    CHECK(run(&n, FORWARD) && sw_mode == M_ACCESS && sw_writes == 1, "forward applied against the fresh read");
+    CHECK(run(&n, UNDO) && sw_mode == M_DEFAULT, "and restored");
+    node_close(&n);
+}
+
+static void case_reread_fails(void)
+{
+    printf("  [H] the apply-time re-read fails\n");
+    node_t n;
+    if (node_open(&n, "h", M_DEFAULT)) { CHECK(0, "node_open"); return; }
+    CHECK(run(&n, CFG), "prior state read");
+    sw_read_fail_next = 1;
+    forward_refused(&n, "when the port cannot be re-read", 1);
+    CHECK(rows(&n, "operation='port.access' AND state='done' AND outcome='not_sent'") == 1,
+          "journal: the forward settled NOT SENT");
+    CHECK(run(&n, FORWARD) && sw_mode == M_ACCESS, "once the port reads again, the change is admitted");
     node_close(&n);
 }
 
@@ -315,6 +409,8 @@ int main(void)
     case_trunk();
     case_uncaptured();
     case_restorable();
+    case_changed_since_read();
+    case_reread_fails();
 
     if (failures) {
         printf("\n=== %d check(s) FAILED (fixture kept: %s) ===\n\n", failures, g_dir);
