@@ -2823,6 +2823,14 @@ test-black-policy: $(LIB)
 	./$(BUILD_DIR)/test_policy
 all-tests: test-black-policy
 
+# port.access.undo through the real execute path: the journal must learn
+# what the (simulated) switch did and what its config said beforehand.
+.PHONY: test-port-undo-daemon
+test-port-undo-daemon: $(LIB)
+	$(CC) $(CFLAGS) tests/test_port_undo_daemon.c $(LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_port_undo_daemon
+	umask 077; ./$(BUILD_DIR)/test_port_undo_daemon
+all-tests: test-port-undo-daemon
+
 .PHONY: test-black-policy-daemon
 test-black-policy-daemon: $(LIB)
 	$(CC) $(CFLAGS) tests/test_policy_daemon.c $(LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_policy_daemon
