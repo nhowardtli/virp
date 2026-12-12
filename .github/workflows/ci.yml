@@ -174,7 +174,10 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ${{ env.DEPS }} python3
       - name: Build shared library
-        run: make shared && make all && make CISCO=1 build/port_native_fixture
+        # build/policy_fixture_daemon is the daemon tests/test_validator_e2e.py
+        # drives. That suite treats a missing harness as a failure, not a
+        # skip, so the pytest step below needs it built here.
+        run: make shared && make all && make CISCO=1 build/port_native_fixture && make CISCO=1 build/policy_fixture_daemon
       # These two load build/libvirp.so directly and need nothing else.
       - name: C/Python parity and bridge verification
         run: |
