@@ -204,7 +204,17 @@ static void *collector_thread(void *arg)
  * driver must have a classifier. Fail-closed default. */
 static virp_trust_tier_t fixture_route(const char *cmd)
 {
-    return (cmd && !strncmp(cmd,"show ",5)) ? VIRP_TIER_GREEN : VIRP_TIER_UNCLASSIFIED;
+    /* The same tiers the REAL Cisco driver gives these commands
+     * (cisco_gate_tier; pinned by tests/test_onode_review.c). Under owner
+     * policy the gate takes the stricter of policy and driver (H4), and a
+     * driver that leaves a command UNCLASSIFIED fails it closed — which
+     * is what this fixture used to do to every `interface ...` line. */
+    if (!cmd) return VIRP_TIER_UNCLASSIFIED;
+    if (!strncmp(cmd,"show running-config",19)) return VIRP_TIER_YELLOW;
+    if (!strncmp(cmd,"show ",5)) return VIRP_TIER_GREEN;
+    if (!strcmp(cmd,"interface Ethernet0/1 switchport mode access") ||
+        !strcmp(cmd,"interface Ethernet0/1 no switchport mode")) return VIRP_TIER_YELLOW;
+    return VIRP_TIER_UNCLASSIFIED;
 }
 static char *read_all(const char *path)
 {

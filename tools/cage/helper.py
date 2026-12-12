@@ -53,6 +53,10 @@ def _verified_v3(raw, *, public_key, session_id, node_id, device_id, command,
     return tier, seq, sid, raw[88:88+size]
 
 
+UNCLASSIFIED_REFUSALS = ('ERROR: multi-command / illegal separator rejected ',
+                         'ERROR: owner policy refused ')
+
+
 def decode(raw, *, public_key, session_id, node_id, device_id, command,
            after_sequence, now_ns=None):
     tier, seq, sid, payload = _verified_v3(
@@ -68,7 +72,11 @@ def decode(raw, *, public_key, session_id, node_id, device_id, command,
         output = payload[12:].decode('utf-8', errors='strict')
     except UnicodeDecodeError as e:
         raise ValueError('invalid_output_encoding') from e
-    if tier == 0 and (subtype != 15 or not output.startswith('ERROR: multi-command / illegal separator rejected ')):
+    # Tier 0 (UNCLASSIFIED) is legitimate only on a refusal that happened
+    # BEFORE any classifier ran: a separator rejection, or the owner
+    # policy turning the request away (security review M9 / issue #32 —
+    # that refusal is now a signed ERROR observation, not a bare code).
+    if tier == 0 and (subtype != 15 or not output.startswith(UNCLASSIFIED_REFUSALS)):
         raise ValueError('unsupported_unclassified_observation')
     return dict(version=3, subtype=subtype, output=output, sequence=seq,
                 session_id=sid.hex(), public_signature_verified=True,
@@ -310,7 +318,8 @@ def execute_observed(transport, request, *, public_key, node_id, device_id,
     # authenticated pre-dispatch refusal families are known safe to release.
     # Unknown/new error vocabulary remains pending until reconciliation.
     refusal_prefixes = ('ERROR: tier gate blocked ', 'ERROR: apply rejected ',
-                        'ERROR: multi-command / illegal separator rejected ')
+                        'ERROR: multi-command / illegal separator rejected ',
+                        'ERROR: owner policy refused ')
     result['recovery_required'] = (result['subtype'] == 15 and
                                   not result['output'].startswith(refusal_prefixes))
     if pending is not None and not result['recovery_required']:

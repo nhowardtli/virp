@@ -194,6 +194,25 @@ static int vb_latest_hash(const char *session, const char *type,
 
 /* External chain_append, as any socket client would issue it. Returns the
  * response length: 4 is a framed error, more is an accepted append. */
+/* Entries of `type` in exactly `session` (stored name). -1 on error. */
+static int vb_count_in(const char *session, const char *type)
+{
+    sqlite3 *db = NULL;
+    int rows = -1;
+    if (sqlite3_open_v2(vb_db, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM chain_entries WHERE "
+                "session_id = ? AND artifact_type = ?", -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, session, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, type, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(st) == SQLITE_ROW) rows = sqlite3_column_int(st, 0);
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return rows;
+}
+
 static ssize_t vb_append(const char *session, const char *type,
                          const char *aid, const char *hash,
                          const char *content)
@@ -398,6 +417,9 @@ TEST(test_34_real_execution_evidence_passes)
     int rc = vb_real_execution(ev, obs, sizeof(obs), &olen);
     ASSERT_EQ(rc, 0);
 
+    int in_gate_before = vb_count_in("gate-enforce:" VB_DEV_A, "validation");
+    int in_val_before  = vb_count_in("validation:" VB_DEV_A, "validation");
+
     vb_verdict_t v;
     vb_validate("gate-enforce:" VB_DEV_A, "gate-enforce:" VB_DEV_A,
                 VB_DEV_A, "state_read", ev, &v);
@@ -408,6 +430,21 @@ TEST(test_34_real_execution_evidence_passes)
     ASSERT_EQ(malformed, 0);
     int passed = vb_is_pass(&v);
     ASSERT_EQ(passed, 1);
+
+    /* CITED, NOT WRITTEN (security review M5). The turn named the gate
+     * session and its evidence was read from there; the decision itself
+     * was recorded under validation:<device>, and the gate session — the
+     * daemon's own record of what it executed — gained nothing. */
+    int in_gate_after = vb_count_in("gate-enforce:" VB_DEV_A, "validation");
+    int in_val_after  = vb_count_in("validation:" VB_DEV_A, "validation");
+    ASSERT_EQ(in_gate_before, 0);
+    ASSERT_EQ(in_gate_after, 0);
+    ASSERT_EQ(in_val_after, in_val_before + 1);
+    /* ...and a client cannot append to that session either. */
+    ssize_t vn = vb_append("validation:" VB_DEV_A, "evidence_item",
+                           "note-in-validation-session", ev, "{}");
+    int val_refused = (vn == 4);
+    ASSERT_EQ(val_refused, 1);
 }
 
 /* Does the validator's manifest parser accept `session` as a session_id?
@@ -699,17 +736,28 @@ TEST(test_31a_self_written_evidence_in_device_session_blocks)
     int forged_refused = (fn == 4);
     ASSERT_EQ(forged_refused, 1);
 
-    /* ...so the best a client can do is an allowed type with that body. */
+    /* ...and so is an ALLOWED type carrying that body: a client cannot
+     * write into the device's gate session at all (security review M5).
+     * Before M5 this append landed, and the validator had to tell the
+     * look-alike from a real execution by its type. */
+    int before = vb_count_in("gate-enforce:" VB_DEV_A, "evidence_item");
     ssize_t an = vb_append("gate-enforce:" VB_DEV_A, "evidence_item",
                            "note-in-gate-session", h, body);
-    int appended = (an > 4);
-    ASSERT_EQ(appended, 1);
+    int refused = (an == 4);
+    ASSERT_EQ(refused, 1);
+    int after = vb_count_in("gate-enforce:" VB_DEV_A, "evidence_item");
+    ASSERT_EQ(before, 0);
+    ASSERT_EQ(after, 0);
 
+    /* Citing the hash therefore resolves to nothing, and blocks. */
     vb_verdict_t v;
     vb_validate("turn-31a2", "turn-31a2", VB_DEV_A, "config_change", h, &v);
-    vb_show("look-alike body in device session", &v);
-    int blocked = vb_is_block_with(&v, VALIDATOR_VIOLATION_EVIDENCE_NOT_EXECUTION);
+    vb_show("look-alike body refused from the device session", &v);
+    ASSERT_EQ(v.ok, 1);
+    int blocked = (strcmp(v.decision, "block") == 0);
     ASSERT_EQ(blocked, 1);
+    int passed = vb_is_pass(&v);
+    ASSERT_EQ(passed, 0);
 }
 
 /* The daemon's own non-execution records are not executions either: the
