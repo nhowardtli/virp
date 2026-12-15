@@ -25,12 +25,13 @@ def encode(value):
 
 
 def validate(data, now):
-    if (set(data) != {'heads', 'observed', 'source'} or data['source'] != 'colo211'
-            or type(data['observed']) is not int or not -30 <= now-data['observed'] <= 900
+    if (not isinstance(data, dict) or set(data) != {'heads', 'observed', 'source'} or data['source'] != 'colo211'
+            or type(data['observed']) is not int or data['observed'] <= 0
+            or type(now) is not int or now <= 0 or not -30 <= now-data['observed'] <= 900
             or not isinstance(data['heads'], dict) or not 0 < len(data['heads']) <= 20000):
         raise ValueError("unexpected or stale snapshot")
     for key, row in data['heads'].items():
-        if (not HASH.fullmatch(key) or not isinstance(row, list) or len(row) != 2
+        if (not isinstance(key, str) or not HASH.fullmatch(key) or not isinstance(row, list) or len(row) != 2
                 or type(row[0]) is not int or not 0 <= row[0] < 2**63
                 or not isinstance(row[1], str) or not HASH.fullmatch(row[1])):
             raise ValueError("invalid commitment")
@@ -61,7 +62,14 @@ def register(db, data, key, now):
     digest = hashlib.sha256(snapshot).hexdigest()
     db.execute('CREATE TABLE IF NOT EXISTS checkpoints('
                'seq INTEGER PRIMARY KEY, digest TEXT UNIQUE, payload BLOB, body BLOB, signature BLOB)')
+    # Take ownership only after BEGIN succeeds. A caller's pre-existing
+    # transaction must never be committed or rolled back by this operation.
     db.execute('BEGIN IMMEDIATE')
+    with db:
+        return _register_locked(db, data, key, now, snapshot, digest)
+
+
+def _register_locked(db, data, key, now, snapshot, digest):
     prior = db.execute('SELECT * FROM checkpoints ORDER BY seq DESC LIMIT 1').fetchone()
     seq, link, heads = 1, '0'*64, {}
     if prior:
@@ -83,13 +91,15 @@ def register(db, data, key, now):
     signature = key.sign(body)
     db.execute('INSERT INTO checkpoints VALUES(?,?,?,?,?)',
                (seq, digest, snapshot, body, signature))
-    db.commit()
     return [body.decode(), signature.hex()]
 
 
 if __name__ == '__main__':
     key = Ed25519PrivateKey.from_private_bytes((ETC/'key').read_bytes())
-    data = json.loads(sys.stdin.buffer.read(4000000))
+    raw = sys.stdin.buffer.read(4000001)
+    if len(raw) > 4000000:
+        raise ValueError('checkpoint input too large')
+    data = json.loads(raw)
     with sqlite3.connect(STATE/'checkpoints.db') as db:
         receipt = register(db, data, key, int(time.time()))
     print(json.dumps(receipt))

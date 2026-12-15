@@ -40,6 +40,36 @@ class IndependentObserver(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.pair(self.snapshot)
 
+    def test_rejection_releases_writer_and_next_fresh_snapshot_succeeds(self):
+        first = self.pair(self.snapshot)
+        with self.assertRaisesRegex(ValueError, 'replay'):
+            self.pair(self.snapshot)
+        self.assertFalse(self.db.in_transaction)
+        second = self.pair(dict(self.snapshot, observed=1001))
+        head = verify_checkpoint.verify(self.public, [first, second])
+        self.assertEqual(head['seq'], 2)
+
+    def test_caller_transaction_is_not_committed_or_rolled_back(self):
+        self.pair(self.snapshot)
+        self.db.execute('BEGIN')
+        with self.assertRaises(sqlite3.OperationalError):
+            self.pair(dict(self.snapshot, observed=1001))
+        self.assertTrue(self.db.in_transaction)
+        self.db.rollback()
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM checkpoints').fetchone()[0], 1)
+
+    def test_signing_failure_preserves_prior_receipt(self):
+        first = self.pair(self.snapshot)
+        signer = MagicMock()
+        signer.public_key.return_value = self.key.public_key()
+        signer.sign.side_effect = OSError('fixture failure')
+        with self.assertRaises(OSError):
+            checkpoint.register(self.db, dict(self.snapshot, observed=1001), signer, 1001)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM checkpoints').fetchone()[0], 1)
+        second = self.pair(dict(self.snapshot, observed=1002))
+        self.assertEqual(verify_checkpoint.verify(self.public, [first, second])['seq'], 2)
+
     def test_swapped_records_or_forged_receipt(self):
         first = self.pair(self.snapshot)
         second = self.pair(dict(self.snapshot, observed=1001))
@@ -55,6 +85,9 @@ class IndependentObserver(unittest.TestCase):
             verify_checkpoint.verify(self.public, [first, fork])
         with self.assertRaisesRegex(ValueError, 'reconciled'):
             self.pair(dict(self.snapshot, observed=1002))
+        self.assertFalse(self.db.in_transaction)
+        with self.assertRaisesRegex(ValueError, 'reconciled'):
+            self.pair(dict(self.snapshot, observed=1003))
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM checkpoints').fetchone()[0], 2)
 
     def test_missing_and_regressed_sessions(self):
