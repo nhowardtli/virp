@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -65,6 +66,40 @@ class Continuity(unittest.TestCase):
             entry_hashes='consistent', primary_hmac='unchecked', artifact_bodies='unchecked'))
         self.assertNotIn('private', json.dumps(result))
         self.assertEqual(before, self.path.read_bytes())
+
+    def test_writer_can_advance_between_head_and_entry_queries(self):
+        mode, = self.chain.conn.execute('PRAGMA journal_mode=WAL').fetchone()
+        self.assertEqual(mode, 'wal')
+        original = sqlite3.connect
+        executed = []
+
+        def trace(sql):
+            if 'FROM chain_entries' in sql:
+                self.add_row('private')
+                executed.append(sql)
+
+        def connect(*args, **kwargs):
+            reader = original(*args, **kwargs)
+            reader.set_trace_callback(trace)
+            return reader
+
+        with patch.object(check_continuity.sqlite3, 'connect', side_effect=connect):
+            self.assertEqual(self.check()['entries'], 5)
+        self.assertEqual(len(executed), 1)
+        self.assertEqual(self.check()['entries'], 6)
+
+    def test_nonexistent_database_is_never_created(self):
+        missing = self.path.with_name('not present.db')
+        with self.assertRaises(sqlite3.OperationalError):
+            self.check(missing)
+        self.assertFalse(missing.exists())
+
+    def test_missing_retained_session_even_if_other_heads_match(self):
+        self.chain.conn.execute("DELETE FROM chain_heads WHERE session_id='other'")
+        self.chain.conn.execute("DELETE FROM chain_entries WHERE session_id='other'")
+        self.chain.conn.commit()
+        with self.assertRaisesRegex(ValueError, 'missing entries or retained sessions'):
+            self.check()
 
     def test_prior_receipt_mismatch_despite_matching_latest_head(self):
         # Sign a different first checkpoint. The second snapshot advances the
