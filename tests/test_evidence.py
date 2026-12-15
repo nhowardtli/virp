@@ -638,6 +638,27 @@ class TestDegradedResults(CollectorCase):
         self.assertNotIn("running_config_baseline", stored)
         self.assertIn("logging_config", stored)
 
+    def test_partial_policy_refusal_is_not_complete_evidence(self):
+        class Partial(FakeSend):
+            def __call__(self, req):
+                if not self.requests:
+                    self.requests.append(req)
+                    return bytes.fromhex("ffffffce")
+                return super().__call__(req)
+
+        send = Partial()
+        self.assertEqual(self.run_cycle(send), 1)
+        self.assertEqual(self.alert_kinds(), ["gate_error"])
+        folder, = [x for x in os.listdir(self.root)
+                   if os.path.isdir(os.path.join(self.root, x))]
+        with open(os.path.join(self.root, folder, "manifest.json")) as f:
+            manifest = json.load(f)
+        expected = manifest["expected_results"]
+        self.assertEqual(len(send.executes()), expected)
+        self.assertEqual(manifest["results"][0]["gate_reason"], "policy_refusal")
+        self.assertEqual(manifest["ok"], expected - 1)
+        self.assertEqual(len(send.chain_appends("evidence_item")), expected - 1)
+
     def test_gate_error_observation_is_alerted(self):
         class ErrSend(FakeSend):
             def __call__(self, req):

@@ -457,9 +457,12 @@ def collect_item(device, item, session_id, controls, provenance,
 
     if "error_code" in obs or obs.get("obs_type") != OBS_DEVICE_OUTPUT:
         rec["status"] = "gate_error"
+        if obs.get("error_code") == -50:
+            rec["gate_reason"] = "policy_refusal"
         alert("gate_error",
               {"device": device, "item": name,
                "error_code": obs.get("error_code"),
+               "gate_reason": rec.get("gate_reason"),
                "obs_type": obs.get("obs_type"),
                "payload": (obs.get("payload") or "")[:300]})
         return rec

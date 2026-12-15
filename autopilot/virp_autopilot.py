@@ -81,6 +81,7 @@ TIER_NAMES = {0x00: "UNCLASSIFIED", 0x01: "GREEN", 0x02: "YELLOW",
               0x03: "RED"}
 OBS_DEVICE_OUTPUT  = 0x07
 OBS_OUTCOME_SIGNED = 0x09
+OBS_CHAIN_ENTRY    = 0x0A
 OBS_CHAIN_VERIFY   = 0x0B
 OBS_ERROR          = 0x0F
 
@@ -456,6 +457,27 @@ def verify_observation(raw, workdir="/tmp"):
             pass
 
 
+def append_acknowledged(req):
+    """Require a verified chain-entry reply for this session. Never replay.
+
+    This receipt identifies the session and chain entry. It does not prove
+    artifact content independently of a subsequent chain verification.
+    """
+    try:
+        raw = onode_send(req)
+        obs = parse_observation(raw)
+        if obs.get("obs_type") != OBS_CHAIN_ENTRY or not verify_observation(raw):
+            return False
+        entry = json.loads(obs["payload"])
+        if not isinstance(entry, dict) or entry.get("session_id") != req["session_id"]:
+            return False
+        digest = entry.get("chain_entry_hash")
+        return (isinstance(digest, str) and len(digest) == 64
+                and all(c in "0123456789abcdefABCDEF" for c in digest))
+    except (OSError, ValueError, subprocess.SubprocessError, struct.error):
+        return False
+
+
 def chain_append(session_id, device, raw_obs):
     """Register a verified observation in the trust chain, bridge-style:
     the daemon computes the entry hashes; we supply sha256(raw bytes).
@@ -484,10 +506,7 @@ def chain_append(session_id, device, raw_obs):
     content = "base64:" + base64.b64encode(raw_obs).decode()
     if len(content) < 8192:
         req["artifact_content"] = content
-    resp = onode_send(req)
-    if len(resp) == 4:
-        return None
-    return artifact_id
+    return artifact_id if append_acknowledged(req) else None
 
 
 # ── Alerting ───────────────────────────────────────────────────────────
@@ -542,6 +561,12 @@ def shell_output(payload):
     output with the echoed command line removed."""
     _, _, body = payload.partition("\n")
     return body.strip()
+
+
+def peer_state(payload):
+    """Only explicit, verified service states can establish an outage."""
+    state = shell_output(payload or "")
+    return {"active": True, "inactive": False, "failed": False}.get(state)
 
 
 def eval_peer_liveness(payload):
@@ -747,6 +772,10 @@ def run_cycle():
         ok = (verified and obs["tier"] == 0x01 and
               obs["obs_type"] == OBS_DEVICE_OUTPUT)
         artifact = chain_append(session, device, raw) if verified else None
+        if verified and artifact is None:
+            emit_alert("battery_append_unconfirmed", {"session": session, "device": device})
+            alerts += 1
+            continue
 
         print("  [%s] %s | tier=%s obs=0x%02x seq=%d verified=%s chain=%s"
               % ("OK" if ok else "ALERT", label, obs["tier_name"],
@@ -1005,16 +1034,19 @@ def run_chainwalk():
     else:
         session = "autopilot-chainwalk:%s" % summary["date"]
         h = hashlib.sha256(signed).hexdigest()
-        onode_send({
+        if append_acknowledged({
             "action": "chain_append",
             "session_id": session,
             "artifact_type": CHAINWALK_SUMMARY_TYPE,
             "artifact_id": "chainwalk:%d" % time.time_ns(),
             "artifact_hash": h,
             "artifact_content": summary_json,
-        })
-        print("  signed summary appended: %s (obs sha256 %s...)"
-              % (summary_json, h[:16]))
+        }):
+            print("  signed summary appended: %s (obs sha256 %s...)"
+                  % (summary_json, h[:16]))
+        else:
+            emit_alert("chainwalk_append_unconfirmed", {"session": session})
+            alerts += 1
 
     print("chainwalk complete: %d sessions, %d entries, %d failures"
           % (len(sessions), total_entries, failures))
@@ -1050,19 +1082,20 @@ def compare_views(mine, theirs, now, stale_sec=PEER_STALE_SEC):
     the finding — that is the whole point of the second node."""
     findings = []
 
-    if theirs is None:
-        findings.append({"check": "peer_summary_unreadable",
-                         "detail": "no parseable peer summary"})
-        return findings
-
-    age = now - int(theirs.get("published_at") or 0)
-    if age > stale_sec:
-        findings.append({"check": "peer_summary_stale",
-                         "peer_age_sec": age, "limit_sec": stale_sec})
-
-    if mine is None:
-        findings.append({"check": "local_summary_missing",
-                         "detail": "this node has published no summary yet"})
+    for side, view in (("local", mine), ("peer", theirs)):
+        if view is None:
+            findings.append({"check": ("local_summary_missing" if side == "local"
+                                       else "peer_summary_unreadable"),
+                             "detail": "no usable summary"})
+            continue
+        published = view.get("published_at")
+        if type(published) is not int or published <= 0 or published > now:
+            findings.append({"check": side + "_summary_invalid_time"})
+        elif now - published > stale_sec:
+            findings.append({"check": side + "_summary_stale",
+                             side + "_age_sec": now - published,
+                             "limit_sec": stale_sec})
+    if mine is None or theirs is None:
         return findings
 
     mo = mine.get("observed") or {}
@@ -1120,6 +1153,10 @@ def run_comparator():
         green = obs["tier"] == 0x01 and obs["obs_type"] == OBS_DEVICE_OUTPUT
         ok = verified and green
         artifact = chain_append(session, peer_dev, raw) if verified else None
+        if verified and artifact is None:
+            emit_alert("comparator_append_unconfirmed", {"session": session, "device": peer_dev})
+            alerts += 1
+            continue
 
         print("  [%s] %-16s tier=%s obs=0x%02x verified=%s chain=%s"
               % ("OK" if ok else "ALERT", kind, obs["tier_name"],
@@ -1142,12 +1179,12 @@ def run_comparator():
 
     # Peer daemon liveness.
     live_payload = peer_reads.get("peer_liveness")
-    peer_live = eval_peer_liveness(live_payload) if live_payload else False
-    if not peer_live:
-        emit_alert("peer_daemon_not_active",
+    peer_live = peer_state(live_payload)
+    if peer_live is not True:
+        emit_alert("peer_liveness_unknown" if peer_live is None
+                   else "peer_daemon_not_active",
                    {"peer": NODE.get("peer_node"),
-                    "observed": shell_output(live_payload) if live_payload
-                                else "(unreachable / refused)"})
+                    "observed": shell_output(live_payload or "")[:200]})
         alerts += 1
     print("  peer_live=%s" % peer_live)
 
@@ -1166,6 +1203,9 @@ def run_comparator():
     except (ValueError, AttributeError):
         theirs = None
 
+    mine, theirs = (view if isinstance(view, dict)
+                    and isinstance(view.get("observed", {}), dict) else None
+                    for view in (mine, theirs))
     findings = compare_views(mine, theirs, now)
     for f in findings:
         emit_alert("comparator_" + f["check"], f)
@@ -1190,6 +1230,8 @@ def run_comparator():
                               "node's O-Key; peer signature not verifiable "
                               "(no asymmetric observation signing in VIRP)"),
     }
+    if peer_live is None:
+        verdict["disagreements"] = findings + [{"check": "peer_liveness_unknown"}]
     verdict_json = json.dumps(verdict, sort_keys=True)
     digest = hashlib.sha256(verdict_json.encode()).hexdigest()
     signed = onode_send({"action": "sign_outcome", "command": digest})
@@ -1199,16 +1241,19 @@ def run_comparator():
         emit_alert("comparator_verdict_signing", {"obs": sobs})
         alerts += 1
     else:
-        onode_send({
+        if append_acknowledged({
             "action": "chain_append",
             "session_id": session,
             "artifact_type": COMPARATOR_VERDICT_TYPE,
             "artifact_id": "comparator:%d" % time.time_ns(),
             "artifact_hash": hashlib.sha256(signed).hexdigest(),
             "artifact_content": verdict_json,
-        })
-        print("  signed verdict appended (obs sha256 %s...)"
-              % hashlib.sha256(signed).hexdigest()[:16])
+        }):
+            print("  signed verdict appended (obs sha256 %s...)"
+                  % hashlib.sha256(signed).hexdigest()[:16])
+        else:
+            emit_alert("comparator_append_unconfirmed", {"session": session})
+            alerts += 1
 
     print("comparator complete: %d disagreements, %d alerts"
           % (len(findings), alerts))

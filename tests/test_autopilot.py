@@ -388,6 +388,36 @@ class TestComparator(unittest.TestCase):
         f = ap.compare_views(mine, theirs, self.NOW)
         self.assertTrue(any(x["target"] == "librenms_devices" for x in f))
 
+    def test_stale_local_summary_cannot_pass_against_fresh_peer(self):
+        findings = ap.compare_views(summary(at=self.NOW-1000), summary(), self.NOW)
+        self.assertEqual([f["check"] for f in findings], ["local_summary_stale"])
+
+    def test_bad_timestamp_is_not_fresh(self):
+        for bad in [None, "yesterday", True, self.NOW+60]:
+            findings = ap.compare_views(summary(), summary(at=bad), self.NOW)
+            self.assertEqual(findings[0]["check"], "peer_summary_invalid_time")
+
+    def test_peer_down_requires_explicit_state(self):
+        for state in ("failed", "inactive"):
+            self.assertIs(ap.peer_state(peer_liveness_payload(state)), False)
+        self.assertIs(ap.peer_state(peer_liveness_payload("active")), True)
+        for state in (None, "", "unverified", peer_liveness_payload("unknown")):
+            self.assertIsNone(ap.peer_state(state))
+
+    def test_denied_peer_reads_are_not_an_outage(self):
+        with mock.patch.object(ap, "NODE", {"peer_device": "demo"}), \
+             mock.patch.object(ap, "PUBLISHED_FILE", os.devnull), \
+             mock.patch.object(ap, "chain_head", return_value=None), \
+             mock.patch.object(ap, "onode_send", return_value=bytes.fromhex("ffffffce")) as send, \
+             mock.patch.object(ap, "emit_alert") as alert:
+            self.assertGreater(ap.run_comparator(), 0)
+            kinds = [c.args[0] for c in alert.call_args_list]
+            self.assertEqual(kinds.count("comparator_policy_refusal"), 3)
+            self.assertIn("peer_liveness_unknown", kinds)
+            self.assertNotIn("peer_daemon_not_active", kinds)
+            self.assertIn("comparator_verdict_signing", kinds)
+            self.assertEqual(send.call_count, 4)
+
     def test_stale_peer_summary_flagged(self):
         old = summary(node="virp-node2", at=self.NOW - 1000)
         f = ap.compare_views(summary(), old, self.NOW)
@@ -828,6 +858,57 @@ class TestTemplateExclusions(unittest.TestCase):
         self.assertTrue(self.blocked_hit('"host": "10.0.10.10"', "10.0.10.10"))
         self.assertFalse(self.blocked_hit('"host": "10.0.10.12"', "10.0.10.1"))
         self.assertFalse(self.blocked_hit('"host": "10.0.10.100"', "10.0.10.10"))
+
+
+class TestAppendAcknowledgments(unittest.TestCase):
+    def test_chainwalk_refused_append_fails_even_after_signing(self):
+        signed = {"obs_type": ap.OBS_OUTCOME_SIGNED}
+        with mock.patch.object(ap, "chain_sessions", return_value=[]), \
+             mock.patch.object(ap, "onode_send", return_value=b"response"), \
+             mock.patch.object(ap, "parse_observation", return_value=signed), \
+             mock.patch.object(ap, "verify_observation", return_value=True), \
+             mock.patch.object(ap, "append_acknowledged", return_value=False) as append, \
+             mock.patch.object(ap, "emit_alert") as alert:
+            self.assertEqual(ap.run_chainwalk(), 1)
+            append.assert_called_once()
+            self.assertEqual(alert.call_args.args[0], "chainwalk_append_unconfirmed")
+
+    def test_comparator_refused_append_is_flagged(self):
+        signed = {"obs_type": ap.OBS_OUTCOME_SIGNED}
+        with mock.patch.object(ap, "NODE", {"peer_device": "demo"}), \
+             mock.patch.object(ap, "PUBLISHED_FILE", os.devnull), \
+             mock.patch.object(ap, "chain_head", return_value=None), \
+             mock.patch.object(ap, "execute", return_value=(b"", {"error_code": -50})), \
+             mock.patch.object(ap, "onode_send", return_value=b"response"), \
+             mock.patch.object(ap, "parse_observation", return_value=signed), \
+             mock.patch.object(ap, "verify_observation", return_value=True), \
+             mock.patch.object(ap, "append_acknowledged", return_value=False) as append, \
+             mock.patch.object(ap, "emit_alert") as alert:
+            self.assertGreater(ap.run_comparator(), 0)
+            append.assert_called_once()
+            verdict = json.loads(append.call_args.args[0]["artifact_content"])
+            self.assertIsNone(verdict["peer_live"])
+            self.assertEqual(alert.call_args.args[0], "comparator_append_unconfirmed")
+
+    def test_missing_or_denied_receipt_is_never_replayed(self):
+        for result in [b"", bytes.fromhex("ffffffce"), TimeoutError()]:
+            with mock.patch.object(ap, "onode_send", side_effect=[result]) as send:
+                self.assertIsNone(ap.chain_append("demo", "test", b"sample"))
+                send.assert_called_once()
+
+    def test_receipt_requires_expected_type_signature_session_and_hash(self):
+        good = {"session_id": "demo", "chain_entry_hash": "a"*64}
+        for kind, signed, entry, expected in [
+            (0x0A, True, good, True), (0x0B, True, good, False),
+            (0x0A, False, good, False), (0x0A, True, [], False),
+            (0x0A, True, dict(good, session_id="elsewhere"), False),
+            (0x0A, True, dict(good, chain_entry_hash="x"), False),
+        ]:
+            obs = {"obs_type": kind, "payload": json.dumps(entry)}
+            with mock.patch.object(ap, "onode_send", return_value=b"test"), \
+                 mock.patch.object(ap, "parse_observation", return_value=obs), \
+                 mock.patch.object(ap, "verify_observation", return_value=signed):
+                self.assertIs(ap.append_acknowledged({"session_id": "demo"}), expected)
 
 
 class TestObservationFailures(unittest.TestCase):

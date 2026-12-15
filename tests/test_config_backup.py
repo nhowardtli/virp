@@ -252,6 +252,23 @@ class TestIdentity(unittest.TestCase):
 # ── Behavior: no baseline / clean / drift ──────────────────────────────
 
 class TestNoBaseline(RunbookCase):
+    def test_policy_refusal_preserves_baseline_and_does_not_retry(self):
+        self.write_baseline(BASELINE_CFG)
+        requests = []
+
+        def deny(request):
+            requests.append(request)
+            return bytes.fromhex("ffffffce")
+
+        rec = self.run_device(deny)
+        self.assertEqual(rec["gate_reason"], "policy_refusal")
+        self.assertEqual(self.alert_kinds(), ["gate_error"])
+        self.assertEqual([r["action"] for r in requests], ["execute"])
+        directory = os.path.join(self.root, "frr1")
+        self.assertEqual(os.listdir(directory), ["baseline.conf"])
+        with open(os.path.join(directory, "baseline.conf")) as f:
+            self.assertEqual(f.read(), BASELINE_CFG)
+
     def test_first_run_alerts_and_never_adopts(self):
         send = FakeSend(BASELINE_CFG)
         rec = self.run_device(send)

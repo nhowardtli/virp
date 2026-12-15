@@ -329,9 +329,12 @@ def run_device(device, session_id, root=BACKUP_ROOT, send=onode_send,
         return rec
     if "error_code" in obs or obs.get("obs_type") != OBS_DEVICE_OUTPUT:
         rec["status"] = "gate_error"
+        if obs.get("error_code") == -50:
+            rec["gate_reason"] = "policy_refusal"
         emit_alert("gate_error",
                    {"device": device,
                     "error_code": obs.get("error_code"),
+                    "gate_reason": rec.get("gate_reason"),
                     "obs_type": obs.get("obs_type"),
                     "payload": (obs.get("payload") or "")[:300]},
                    alerts_file)
