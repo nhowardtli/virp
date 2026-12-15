@@ -62,8 +62,45 @@ class ObserverReadback(unittest.TestCase):
             sig = sk.sign(body)
             rows.append(json.dumps([body.decode(),sig.hex()]))
             prev = hashlib.sha256(body+sig).hexdigest()
+        self.rows = rows
+        self.signer = sk
         self.args = (key,config,103,{'seq':2,'hash':prev})
         self.items = evidence.package(rows,*self.args)
+
+    def test_invalid_history_cannot_hide_behind_a_valid_head(self):
+        for invalid in ({}, {'a': {'state': 'unknown'}},
+                        {'a': {'state': 'timeout', 'status': 200}},
+                        {'a': {'state': 'reachable', 'status': 302, 'cert_sha256': 'b'*64}},
+                        {'a': {'state': 'unexpected_status', 'status': 200, 'cert_sha256': 'a'*64}}):
+            with self.subTest(results=invalid):
+                rows, prev = [], '0'*64
+                for index, line in enumerate(self.rows):
+                    record = json.loads(json.loads(line)[0])
+                    if index == 0:
+                        record['results'] = invalid
+                    body = canonical(dict(record, previous=prev))
+                    sig = self.signer.sign(body)
+                    rows.append(json.dumps([body.decode(), sig.hex()]))
+                    prev = hashlib.sha256(body+sig).hexdigest()
+                with self.assertRaisesRegex(ValueError, 'coverage|state|fields|mismatch'):
+                    evidence.package(rows, *self.args[:3], {'seq':2, 'hash':prev})
+
+    def test_archive_requires_exact_head_and_does_not_disable_default_freshness(self):
+        key, config, _, anchor = self.args
+        anchor = dict(anchor, at=102)
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            evidence.convert('pack', self.rows, key, config, anchor, 2000)
+        items = evidence.convert('pack', self.rows, key, config, anchor, 2000, True)
+        lines = [json.dumps(item) for item in items]
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            evidence.convert('verify', lines, key, config, anchor, 2000)
+        head, = evidence.convert('verify', lines, key, config, anchor, 2000, True)
+        self.assertEqual((head['validation'], head['hash']), ('archive', anchor['hash']))
+        earlier = json.loads(json.loads(self.rows[1])[0])['previous']
+        for wrong in (dict(anchor, at=103), dict(anchor, hash='f'*64),
+                      dict(seq=1, hash=earlier, at=101)):
+            with self.assertRaises(ValueError):
+                evidence.convert('verify', lines, key, config, wrong, 2000, True)
 
     def test_valid_chain_includes_negative_observations(self):
         head = round_trip(self.items,*self.args)

@@ -27,3 +27,16 @@ The deployment-specific trust pins, addresses, private scripts, recovery steps a
 The evidence module packages a complete validated sample stream as unsubmitted evidence_item artifacts. Each contains the signed observation, pinned producer key ID and a distinct sequence-based artifact ID. Its session namespace is separate from the control reports. Treat these records as unmapped. No live registration is implemented or implied. The independent receipt log and prior checkpoint remain essential.
 
 Run python3 -IB tests/test_observer_evidence.py to write synthetic samples to a temporary SQLite database, authenticate the session head and read the retained bodies through the VIRP verifier. The tests demonstrate that a new internally consistent chain cannot legitimize an altered producer sample or a truncated stream. The trusted key and expected checkpoint must originate outside the artifact store.
+
+### Export and check local JSON Lines
+
+Use a separately retained checkpoint and public key. Keep the output private and use a new output path. From the repository root run
+
+    umask 077
+    set -C
+    python3 -IB observer/evidence.py pack log.jsonl observer.pub targets.json latest.head > items.jsonl
+    python3 -IB observer/evidence.py verify items.jsonl observer.pub targets.json latest.head
+
+Both commands check every sample before emitting output. A current stream must include the checkpoint and end within the freshness window. For historical replay add `--archive` to both commands. This requires the exact final sequence, hash and timestamp from the external checkpoint. The resulting summary says `archive`. The item format stays the same and carries no freshness verdict.
+
+The target labels and pins must cover the whole stream. Pauses and failed checks are retained as signed states. The verifier cannot establish whether an operator intended a pause. A change of pins or target labels requires separate historical configuration support.

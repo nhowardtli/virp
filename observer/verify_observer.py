@@ -13,6 +13,25 @@ def check(condition, message):
         raise ValueError(message)
 
 
+def check_results(results, targets):
+    check(isinstance(results, dict) and results and results.keys() == targets.keys(),
+          'unexpected coverage')
+    for label, result in results.items():
+        check(isinstance(result, dict), 'invalid result')
+        state = result.get('state')
+        if state in ('timeout', 'connection_error', 'certificate_changed', 'not_configured'):
+            check(set(result) == {'state'}, 'unexpected failure fields')
+            continue
+        check(state in ('reachable', 'unexpected_status'), 'invalid endpoint state')
+        status = result.get('status')
+        check(type(status) is int and 100 <= status <= 999, 'invalid HTTP status')
+        expected = status in (200, 301, 302, 303, 307, 308)
+        check(result.get('cert_sha256') == targets[label]['sha256']
+              and expected == (state == 'reachable'), 'pin or response mismatch')
+        elapsed = result.get('elapsed_ms', 0)
+        check(type(elapsed) is int and elapsed >= 0, 'invalid duration')
+
+
 def verify(lines, key, config, now, checkpoint=None):
     verifier = Ed25519PublicKey.from_public_bytes(bytes.fromhex(key.strip()))
     prev = '0'*64
@@ -27,8 +46,10 @@ def verify(lines, key, config, now, checkpoint=None):
         seq += 1
         check(record['schema'] == 'tli.observer.https.v1' and
               record['observer'] == config['observer'], 'wrong source')
-        check(record['previous'] == prev and record['seq'] == seq, 'chain discontinuity')
+        check(record['previous'] == prev and type(record['seq']) is int and record['seq'] == seq, 'chain discontinuity')
         check(type(record['at']) is int and at <= record['at'] <= now+60, 'invalid clock')
+        results = record['results']
+        check_results(results, config['targets'])
         at = record['at']
         prev = hashlib.sha256(body+sig).hexdigest()
         if checkpoint and seq == checkpoint['seq']:
@@ -36,12 +57,6 @@ def verify(lines, key, config, now, checkpoint=None):
             matched = True
     check(matched and seq > 0, 'missing checkpoint or empty log')
     check(now-at <= 900, 'stale observation')
-    results = record['results']
-    check(results.keys() == config['targets'].keys(), 'unexpected coverage')
-    for label, result in results.items():
-        if result['state'] == 'reachable':
-            check(result['cert_sha256'] == config['targets'][label]['sha256']
-                  and result['status'] in (200, 301, 302, 303, 307, 308), 'pin or response mismatch')
     return {'seq': seq, 'hash': prev, 'at': at,
             'endpoints': {k: v['state'] for k, v in results.items()}}
 
