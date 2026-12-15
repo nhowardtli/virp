@@ -79,7 +79,7 @@ def _stage(lines, key, emit):
         yield item
 
 
-def _process(mode, lines, key, config, anchor, now, archive, primary, emit, history=None):
+def _process(mode, lines, key, config, anchor, now, archive, primary, emit, history=None, clock=None):
     wall_time = now
     require(primary is None or mode == "verify")
     if archive:
@@ -93,6 +93,9 @@ def _process(mode, lines, key, config, anchor, now, archive, primary, emit, hist
     head = verify_items(items, key, config, now, anchor, history=history)
     if archive:
         require(head['seq'] == anchor['seq'] and head['at'] == anchor['at'])
+    elif clock is not None:
+        wall_time = int(clock())
+        verify_observer.check_fresh(head['at'], wall_time)
     if mode == 'pack':
         return
     if primary is not None:
@@ -109,7 +112,7 @@ def convert(mode, lines, key, config, anchor, now, archive=False, primary=None):
 
 
 def write_export(destination, mode, lines, key, config, anchor, now, archive=False, primary=None,
-                 *, text=False):
+                 *, text=False, clock=None):
     """Verify a stream once, releasing no bytes before the final checkpoint check."""
     import shutil
     import tempfile
@@ -121,7 +124,7 @@ def write_export(destination, mode, lines, key, config, anchor, now, archive=Fal
                 staged.write(status_report.render(row, history).encode())
             else:
                 staged.write(canonical(row) + b'\n')
-        _process(mode, lines, key, config, anchor, now, archive, primary, emit, history)
+        _process(mode, lines, key, config, anchor, now, archive, primary, emit, history, clock)
         staged.seek(0)
         shutil.copyfileobj(staged, destination)
 
@@ -150,7 +153,8 @@ if __name__ == '__main__':
                          json.loads(args.config.read_text(), object_pairs_hook=unique_object),
                          json.loads(args.checkpoint.read_text(), object_pairs_hook=unique_object),
                          int(time.time()), args.archive,
-                         args.primary.read_bytes() if args.primary else None, text=args.text)
+                         args.primary.read_bytes() if args.primary else None, text=args.text,
+                         clock=time.time)
     except (InvalidSignature, ValueError, KeyError, TypeError, AttributeError,
             RecursionError, OSError) as exc:
         parser.exit(1, f'Observer evidence rejected ({type(exc).__name__}): {exc}\n')

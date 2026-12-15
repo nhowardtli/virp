@@ -39,6 +39,10 @@ def check_results(results, targets):
         check(type(elapsed) is int and elapsed >= 0, 'invalid duration')
 
 
+def check_fresh(at, now):
+    check(-60 <= now-at <= 900, 'stale observation')
+
+
 def verify(lines, key, config, now, checkpoint=None, *, history=None):
     verifier = Ed25519PublicKey.from_public_bytes(bytes.fromhex(key.strip()))
     prev = '0'*64
@@ -65,7 +69,7 @@ def verify(lines, key, config, now, checkpoint=None, *, history=None):
             check(prev == checkpoint['hash'], 'checkpoint mismatch')
             matched = True
     check(matched and seq > 0, 'missing checkpoint or empty log')
-    check(now-at <= 900, 'stale observation')
+    check_fresh(at, now)
     return {'seq': seq, 'hash': prev, 'at': at,
             'endpoints': {k: v['state'] for k, v in results.items()}}
 
@@ -151,6 +155,8 @@ if __name__ == '__main__':
     with opts.log.open() as stream:
         head = verify(stream, opts.public_key.read_text(),
                       json.loads(opts.config.read_text()), now, anchor)
+    now = int(time.time())
+    check_fresh(head['at'], now)
     if opts.primary:
         head['comparison'] = compare_export(head, opts.primary.read_bytes(), now)
     print(json.dumps(head, sort_keys=True))

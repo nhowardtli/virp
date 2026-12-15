@@ -239,6 +239,29 @@ class ObserverReadback(unittest.TestCase):
             history.record(dict(at=at, results={'mock':{'state':'reachable'}}))
         self.assertEqual((history.longest, history.gaps), (901, 1))
 
+    def test_expiry_during_processing_releases_no_output(self):
+        key, config, now, anchor = self.args
+        for mode, lines in (('pack', self.rows), ('verify', list(map(json.dumps, self.items)))):
+            dest = io.BytesIO()
+            with self.assertRaisesRegex(ValueError, 'stale'):
+                evidence.write_export(dest, mode, lines, key, config, anchor, now,
+                                      clock=lambda: 1003)
+            self.assertEqual(dest.getvalue(), b'')
+            evidence.write_export(dest, mode, lines, key, config, dict(anchor, at=102),
+                                  now, archive=True, clock=lambda: 1003)
+            self.assertTrue(dest.getvalue())
+
+    def test_primary_freshness_uses_verification_finish_time(self):
+        key, config, now, anchor = self.args
+        dest = io.BytesIO()
+        source = dict(node='virp-lab', published_at=101, alerts=1, observed={})
+        evidence.write_export(dest, 'verify', map(json.dumps, self.items), key, config,
+                              anchor, now, primary=json.dumps(source).encode(), clock=lambda: 1002)
+        result = json.loads(dest.getvalue())['comparison']
+        self.assertEqual(result['primary_status'], 'stale')
+        self.assertEqual(result['evaluated_at'], 1002)
+        self.assertIsNone(result['primary_alerts'])
+
     def test_valid_chain_includes_negative_observations(self):
         head = round_trip(self.items,*self.args)
         self.assertEqual(head['endpoints'],{'a':'timeout'})
