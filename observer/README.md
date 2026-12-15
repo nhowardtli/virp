@@ -40,3 +40,13 @@ Use a separately retained checkpoint and public key. Keep the output private and
 Both commands check every sample before emitting output. A current stream must include the checkpoint and end within the freshness window. For historical replay add `--archive` to both commands. This requires the exact final sequence, hash and timestamp from the external checkpoint. The resulting summary says `archive`. The item format stays the same and carries no freshness verdict.
 
 The target labels and pins must cover the whole stream. Pauses and failed checks are retained as signed states. The verifier cannot establish whether an operator intended a pause. A change of pins or target labels requires separate historical configuration support.
+
+### Compare with the Autopilot publication
+
+    python3 -IB observer/evidence.py verify items.jsonl observer.pub targets.json latest.head --primary published.json
+
+Supply the virp-lab publication or its reduced export. The observer key ID identifies the signing key for HTTPS samples only. The primary digest identifies the exact unsigned input bytes, including whitespace. Neither the primary metrics nor the combined report are signed by the observer. No input is sent to a peer or written to the chain.
+
+For archive replay, add `--archive` and use the reduced export with its original integer `read_at`. Freshness then describes conditions at that capture time. The capture must fall within the observer window (60 seconds before to 900 seconds after the signed sample). Current mode always evaluates against the local clock.
+
+Read `primary_status` for timing, `primary_values` for usable counts and `primary_issues` for missing or rejected values. Old or invalid timestamps suppress alert and inventory counts. Zero active agents with a positive total is reportable. A zero Wazuh total may indicate access filtering. HTTPS reachability provides no independent counts, so count comparison remains unavailable even with a complete primary report. This path leaves the native peer comparator unchanged.

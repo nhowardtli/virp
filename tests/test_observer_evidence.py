@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -13,6 +14,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 here = Path(__file__).resolve().parent
 sys.path[:0] = [str(here.parent/'observer'), str(here)]
+import test_autopilot as publisher
 import test_evidence as fixture
 import evidence
 import chain_read
@@ -101,6 +103,69 @@ class ObserverReadback(unittest.TestCase):
                       dict(seq=1, hash=earlier, at=101)):
             with self.assertRaises(ValueError):
                 evidence.convert('verify', lines, key, config, wrong, 2000, True)
+
+    def comparison(self, primary, archive=False):
+        key, config, now, anchor = self.args
+        head, = evidence.convert('verify', map(json.dumps, self.items), key, config,
+                                 dict(anchor, at=102), 2000 if archive else now,
+                                 archive, json.dumps(primary).encode())
+        self.assertEqual(head['validation'], 'archive' if archive else 'current')
+        self.assertEqual(head['observer_key_id'], hashlib.sha256(bytes.fromhex(key)).hexdigest())
+        result = head['comparison']
+        self.assertEqual(result['primary_provenance'], 'unsigned_summary')
+        self.assertEqual(result['count_comparison'], 'unavailable')
+        self.assertEqual(result['observer'], {'a': 'timeout'})
+        return result
+
+    def test_real_publisher_preserves_zero_and_filtered_counts(self):
+        ap = publisher.ap
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(ap, 'PUBLISHED_FILE', str(Path(tmp)/'published.json')), \
+             mock.patch.object(ap, 'NODE', {'node':'virp-lab'}), \
+             mock.patch.object(ap, 'chain_head', return_value='private-chain-head'), \
+             mock.patch.object(ap.time, 'time', return_value=101):
+            for total in (6, 0):
+                ap.publish_summary({'wazuh_summary':[publisher.wazuh_summary_payload(0, total)],
+                                    'librenms_devices':[publisher.librenms_payload('devices', 0)]}, 0)
+                primary = json.loads(Path(ap.PUBLISHED_FILE).read_text())
+                result = self.comparison(primary)
+                self.assertEqual(result['primary_alerts'], 0)
+                self.assertEqual(result['primary_values'], {
+                    'librenms_devices':0, 'wazuh_active':0 if total else None,
+                    'wazuh_total':total or None})
+                self.assertNotIn('private-chain-head', json.dumps(result))
+
+    def test_archive_primary_is_evaluated_at_capture_only(self):
+        primary = dict(node='virp-lab', published_at=108, read_at=110, alerts=18,
+                       observed={'wazuh_active':None})
+        result = self.comparison(primary, True)
+        self.assertEqual(result['evaluated_at'], 110)
+        self.assertEqual(result['primary_alerts'], 18)
+        self.assertEqual(list(result['primary_issues'].values()), ['missing']*3)
+        self.assertEqual(result['primary_sha256'], hashlib.sha256(json.dumps(primary).encode()).hexdigest())
+        for read in (None, True, 1003, 2001):
+            with self.assertRaises(ValueError):
+                self.comparison(dict(primary, read_at=read), True)
+
+    def test_stale_and_invalid_primary_suppress_alerts_and_values(self):
+        for published, read, status in ((1, 1002, 'stale'), (True, 103, 'invalid_time'),
+                                        (104, 103, 'invalid_time'), (101, 104, 'invalid_time')):
+            result = self.comparison(dict(node='virp-lab', published_at=published,
+                                     read_at=read, alerts=1, observed={'wazuh_total':6}),
+                                     archive=read == 1002)
+            self.assertEqual(result['primary_status'], status)
+            self.assertIsNone(result['primary_alerts'])
+            self.assertIsNone(result['primary_values']['wazuh_total'])
+
+    def test_invalid_counts_and_source(self):
+        primary = dict(node='virp-lab', published_at=103, alerts=False)
+        for total, issue in ((0, 'zero_total_unverified'), (3, 'inconsistent_counts')):
+            result = self.comparison(dict(primary, observed=dict(wazuh_active=4,
+                                     wazuh_total=total, librenms_devices=-1)))
+            self.assertEqual(result['primary_issues'], dict(alerts='invalid_count',
+                             librenms_devices='invalid_count', wazuh_active=issue, wazuh_total=issue))
+        with self.assertRaisesRegex(ValueError, 'unexpected primary'):
+            self.comparison(dict(primary, node='other'))
 
     def test_valid_chain_includes_negative_observations(self):
         head = round_trip(self.items,*self.args)

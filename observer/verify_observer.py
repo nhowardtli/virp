@@ -61,18 +61,70 @@ def verify(lines, key, config, now, checkpoint=None):
             'endpoints': {k: v['state'] for k, v in results.items()}}
 
 
+METRICS = ('wazuh_active', 'wazuh_total', 'librenms_devices')
+
+
 def compare(head, primary, now):
-    # The original published summary is operator-supplied, not a signed attestation.
-    check(primary['node'] == 'virp-lab', 'unexpected primary')
-    age = now-primary['published_at']
-    check(-60 <= now-head['at'] <= 900, 'stale observer')
-    return {'observer': head['endpoints'], 'primary_alerts': primary['alerts'],
-            'primary_fresh': 0 <= age <= 900,
-            'primary_metrics': {name: ('unavailable' if not 0 <= age <= 900 or
-                                type(primary['observed'].get(name)) is not int
-                                else 'reported') for name in
-                                ('wazuh_active', 'wazuh_total', 'librenms_devices')},
-            'count_comparison': 'unavailable'}
+    """Pair signed HTTPS states with an unsigned Autopilot summary."""
+    check(isinstance(primary, dict) and primary.get('node') == 'virp-lab',
+          'unexpected primary')
+    check(type(now) is int and -60 <= now-head['at'] <= 900, 'stale observer')
+    published = primary.get('published_at')
+    read = primary.get('read_at', now)
+    if not all(type(t) is int and t > 0 for t in (published, read)) or not published <= read <= now:
+        status = 'invalid_time'
+    elif now - published > 900:
+        status = 'stale'
+    else:
+        status = 'fresh'
+
+    observed = primary.get('observed')
+    values, issues = {}, {}
+    for name in (*METRICS, 'alerts'):
+        source = primary if name == 'alerts' else observed
+        value = source.get(name) if isinstance(source, dict) else None
+        if status != 'fresh':
+            issues[name] = status
+        elif value is None:
+            issues[name] = 'missing'
+        elif type(value) is not int or value < 0:
+            issues[name] = 'invalid_count'
+        values[name] = None if name in issues else value
+
+    active, total = values['wazuh_active'], values['wazuh_total']
+    # Match Autopilot's handling of resource-filtered Wazuh summaries.
+    if total == 0:
+        for name in ('wazuh_active', 'wazuh_total'):
+            values[name] = None
+            issues[name] = 'zero_total_unverified'
+    elif active is not None and total is not None and active > total:
+        for name in ('wazuh_active', 'wazuh_total'):
+            values[name] = None
+            issues[name] = 'inconsistent_counts'
+
+    return {'observer': head['endpoints'], 'primary_alerts': values.pop('alerts'),
+            'primary_node': primary['node'], 'primary_provenance': 'unsigned_summary',
+            'evaluated_at': now, 'published_at': published if type(published) is int else None,
+            'read_at': read if 'read_at' in primary and type(read) is int else None,
+            'primary_status': status, 'primary_fresh': status == 'fresh',
+            'primary_metrics': {k: 'unavailable' if v is None else 'reported'
+                                for k, v in values.items()},
+            'primary_values': values, 'primary_issues': issues,
+            'count_comparison': 'unavailable',
+            'count_comparison_reason': 'observer_measures_https_only'}
+
+
+def compare_export(head, data, now, archive=False):
+    primary = json.loads(data)
+    if archive:
+        # The capture time is supplied by the unsigned export, never used to
+        # verify the observer chain or establish current freshness.
+        check(isinstance(primary, dict) and type(primary.get('read_at')) is int
+              and 0 < primary['read_at'] <= now, 'invalid archive capture time')
+        now = primary['read_at']
+    result = compare(head, primary, now)
+    result['primary_sha256'] = hashlib.sha256(data).hexdigest()
+    return result
 
 
 if __name__ == '__main__':
@@ -88,5 +140,5 @@ if __name__ == '__main__':
         head = verify(stream, opts.public_key.read_text(),
                       json.loads(opts.config.read_text()), now, anchor)
     if opts.primary:
-        head['comparison'] = compare(head, json.loads(opts.primary.read_text()), now)
+        head['comparison'] = compare_export(head, opts.primary.read_bytes(), now)
     print(json.dumps(head, sort_keys=True))

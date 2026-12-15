@@ -65,8 +65,10 @@ def verify_items(items, key, config, now, anchor):
     return verify_observer.verify(lines, key, config, now, anchor)
 
 
-def convert(mode, lines, key, config, anchor, now, archive=False):
+def convert(mode, lines, key, config, anchor, now, archive=False, primary=None):
     """Validate the complete input before returning any output."""
+    wall_time = now
+    require(primary is None or mode == "verify")
     if archive:
         # Archive verification is bound to the exact, separately retained head.
         now = anchor['at']
@@ -81,6 +83,9 @@ def convert(mode, lines, key, config, anchor, now, archive=False):
         require(head['seq'] == anchor['seq'] and head['at'] == anchor['at'])
     if mode == 'pack':
         return items
+    if primary is not None:
+        head['comparison'] = verify_observer.compare_export(head, primary, wall_time, archive)
+        head['observer_key_id'] = hashlib.sha256(bytes.fromhex(key)).hexdigest()
     return [dict(head, validation='archive' if archive else 'current')]
 
 
@@ -95,13 +100,17 @@ if __name__ == '__main__':
         parser.add_argument(name, type=Path)
     parser.add_argument('--archive', action='store_true',
                         help='require exact historical head instead of current freshness')
+    parser.add_argument('--primary', type=Path, help='unsigned Autopilot summary for verify')
     args = parser.parse_args()
+    if args.primary and args.mode != 'verify':
+        parser.error('--primary requires verify')
     try:
         with args.source.open() as stream:
             output = convert(args.mode, stream, args.public_key.read_text().strip(),
                              json.loads(args.config.read_text()),
                              json.loads(args.checkpoint.read_text()),
-                             int(time.time()), args.archive)
+                             int(time.time()), args.archive,
+                             args.primary.read_bytes() if args.primary else None)
     except (InvalidSignature, ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
         parser.exit(1, f'Observer evidence rejected ({type(exc).__name__}): {exc}\n')
     for row in output:
