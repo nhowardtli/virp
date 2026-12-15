@@ -71,6 +71,9 @@ def run(root, minutes):
             scenario = {0:'healthy', 5:'zero', 30:'refused', 35:'transport',
                         40:'uncertain'}.get(phase, 'healthy')
             publish(primary, scenario)
+            reduced = subprocess.run([sys.executable, '-IB', str(CLI.with_name('reduce_primary.py')),
+                                      str(primary)], capture_output=True, check=True, timeout=20)
+            (root/'reduced').write_bytes(reduced.stdout)
         if minute % 5 == 0 and phase not in (45, 50, 55, 60):
             seq += 1
             state = {'state':'reachable','cert_sha256':'a'*64,'status':302,'elapsed_ms':2}
@@ -120,6 +123,14 @@ def run(root, minutes):
         if fresh and scenario in reasons:
             insist(set(c['primary_issues'].values()) == {reasons[scenario]}, 'wrong reason')
         if minute % 5 == 0:
+            text = invoke('verify', items, '--primary', str(root/'reduced'), '--text')
+            if text.returncode and before-at == 900 and b'stale observation' in text.stderr:
+                print(minute, seq, 'observer expired before text report', flush=True)
+                continue
+            insist(text.returncode == 0 and b'Unsigned Autopilot' in text.stdout,
+                   repr(text.stderr))
+            if scenario in reasons and fresh:
+                insist(reasons[scenario].replace('_', ' ').encode() in text.stdout, 'lost reason')
             saved = round_trip([json.loads(line) for line in pack.stdout.splitlines()], key,
                                config, before, json.loads(anchor.read_bytes()))
             insist(saved['hash'] == prev, 'chain mismatch')
