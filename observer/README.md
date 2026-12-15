@@ -1,0 +1,23 @@
+# Independent VIRP observer
+
+The observer has two separate functions. The scheduled service makes anonymous HTTPS requests to explicitly enabled, certificate-pinned endpoints. The checkpoint intake signs a receipt for a reduced snapshot carried from a primary by the operator. Neither function needs a primary secret, a control-plane credential or a public listener. No primary policy grants are changed.
+
+The checked-in unit intentionally denies all IP traffic. Install site-specific IPAddressAllow values, a dedicated service account and the approved target pins before use. The reference timer is independent of the laptop.
+
+## What the data means
+
+A successful TLS handshake with a pinned certificate and an expected HEAD response establishes dashboard reachability at the sample time. It does not establish device health, agent counts or agreement between observers. No redirects are followed. A certificate change requires independent reconciliation. An endpoint marked not_configured is skipped.
+
+The first accepted record in each stream is anchored by the operator. Keep the Ed25519 public key and checkpoints off the VM. Check signatures, links and ordering using verify_observer.py and verify_checkpoint.py. Retain failed observations. An older log with valid signatures can only be distinguished from a restored snapshot using separately held checkpoints. A same-host guest shares the hypervisor failure and trust domain.
+
+The operator checks the primary database in a single read transaction. Before carrying a new snapshot, compare every previously retained sequence and hash to the exact historical row on the primary, including sessions whose heads advanced. Check each current head against the latest entry. Carry only SHA-256 hashed session names, sequences, head hashes, source label and time. Never transfer the database, session names, authentication keys or raw event content. The snapshot format is local to the observer. Its receipt is not a native VIRP authorization, an independent account of command execution, or proof that the primary supplied truthful data.
+
+## Recovery and qualification
+
+A snapshot must be fresh within 15 minutes and advance the previous source timestamp. A missing session, switch at the same sequence, or regression yields a signed conflict and holds further intake until the stored evidence has been reconciled. Never automatically resend after a timeout. Inspect the retained digest first. If the signer is lost, preserve the old public key and original logs. An unverified replacement key must not silently continue the stream.
+
+Run the offline tests with Python 3 and cryptography installed.
+
+    python3 -IB observer/test_observer.py
+
+The deployment-specific trust pins, addresses, private scripts, recovery steps and custody record belong outside the source repository.

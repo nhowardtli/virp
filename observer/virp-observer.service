@@ -1,0 +1,25 @@
+[Unit]
+Description=VIRP independent dashboard reachability observer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=virp-observer
+Group=virp-observer
+ExecStart=/usr/bin/python3 -I /opt/virp-observer/observer.py sample
+StateDirectory=virp-observer
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+# Add an explicit IPAddressAllow for each authorized endpoint at installation.
+MemoryMax=128M
+TasksMax=12
+UMask=0077
+TimeoutStartSec=40
