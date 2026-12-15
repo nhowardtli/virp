@@ -50,3 +50,7 @@ Supply the virp-lab publication or its reduced export. The observer key ID ident
 For archive replay, add `--archive` and use the reduced export with its original integer `read_at`. Freshness then describes conditions at that capture time. The capture must fall within the observer window (60 seconds before to 900 seconds after the signed sample). Current mode always evaluates against the local clock.
 
 Read `primary_status` for timing, `primary_values` for usable counts and `primary_issues` for missing or rejected values. Old or invalid timestamps suppress alert and inventory counts. Zero active agents with a positive total is reportable. A zero Wazuh total may indicate access filtering. HTTPS reachability provides no independent counts, so count comparison remains unavailable even with a complete primary report. This path leaves the native peer comparator unchanged.
+
+### Real-clock integration test
+
+Run `python3 -IB tests/observer_soak.py --minutes 130` for two 65-minute cycles. Omit the duration for a single smoke check. Each minute a new CLI process validates synthetic observations and reads a local publication. Five-minute steps simulate zero active agents, halted primary publication, refused reads, timeouts, uncertain receipts and a paused observer. The test checks expiry and recovery against the real 15-minute window and replays retained artifacts through disposable SQLite. It creates no schedule or live requests. Synthetic probe verification and append responses exercise the publisher only.
