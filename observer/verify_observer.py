@@ -39,7 +39,7 @@ def check_results(results, targets):
         check(type(elapsed) is int and elapsed >= 0, 'invalid duration')
 
 
-def verify(lines, key, config, now, checkpoint=None):
+def verify(lines, key, config, now, checkpoint=None, *, history=None):
     verifier = Ed25519PublicKey.from_public_bytes(bytes.fromhex(key.strip()))
     prev = '0'*64
     seq = 0
@@ -57,6 +57,8 @@ def verify(lines, key, config, now, checkpoint=None):
         check(type(record['at']) is int and at <= record['at'] <= now+60, 'invalid clock')
         results = record['results']
         check_results(results, config['targets'])
+        if history is not None:
+            history.record(record)
         at = record['at']
         prev = hashlib.sha256(body+sig).hexdigest()
         if checkpoint and seq == checkpoint['seq']:

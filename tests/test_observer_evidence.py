@@ -210,6 +210,35 @@ class ObserverReadback(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'duplicate'):
             evidence.convert('verify', lines, key, config, anchor, now)
 
+    def test_text_archive_has_distinct_sources_and_history(self):
+        key, config, now, anchor = self.args
+        report = io.BytesIO()
+        primary = dict(node='virp-lab', published_at=102, read_at=103, alerts=1,
+                       observed={'librenms_devices':0},
+                       collection_issues={'wazuh_active':'reported_policy_refusal'},
+                       chain_head='private')
+        evidence.write_export(report, 'verify', map(json.dumps, self.items), key, config,
+                              dict(anchor, at=102), 2000, True, json.dumps(primary).encode(), text=True)
+        output = report.getvalue().decode()
+        for marker in ('ARCHIVE', 'timeout=2', 'Unsigned Autopilot', 'Longest interval 1s',
+                       'reported policy refusal', 'LibreNMS devices   0', 'comparison unavailable'):
+            self.assertIn(marker, output)
+        self.assertNotIn('private', output)
+
+    def test_text_failure_does_not_print_provisional_totals(self):
+        key, config, now, anchor = self.args
+        report = io.BytesIO()
+        with self.assertRaisesRegex(ValueError, 'checkpoint mismatch'):
+            evidence.write_export(report, 'verify', map(json.dumps, self.items), key, config,
+                                  dict(anchor, hash='f'*64), now, text=True)
+        self.assertEqual(report.getvalue(), b'')
+
+    def test_gap_counts_observation_intervals_only(self):
+        history = evidence.status_report.History()
+        for at in (100, 1000, 1901, 2801):
+            history.record(dict(at=at, results={'mock':{'state':'reachable'}}))
+        self.assertEqual((history.longest, history.gaps), (901, 1))
+
     def test_valid_chain_includes_negative_observations(self):
         head = round_trip(self.items,*self.args)
         self.assertEqual(head['endpoints'],{'a':'timeout'})

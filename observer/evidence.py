@@ -13,6 +13,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import verify_observer
+import status_report
 from observer import canonical
 from reduce_primary import unique_object
 
@@ -65,9 +66,9 @@ def _signed_lines(items, key):
         yield line
 
 
-def verify_items(items, key, config, now, anchor):
+def verify_items(items, key, config, now, anchor, *, history=None):
     require(anchor and type(anchor['seq']) is int and anchor['seq'] > 0)
-    return verify_observer.verify(_signed_lines(items, key), key, config, now, anchor)
+    return verify_observer.verify(_signed_lines(items, key), key, config, now, anchor, history=history)
 
 
 def _stage(lines, key, emit):
@@ -78,7 +79,7 @@ def _stage(lines, key, emit):
         yield item
 
 
-def _process(mode, lines, key, config, anchor, now, archive, primary, emit):
+def _process(mode, lines, key, config, anchor, now, archive, primary, emit, history=None):
     wall_time = now
     require(primary is None or mode == "verify")
     if archive:
@@ -89,7 +90,7 @@ def _process(mode, lines, key, config, anchor, now, archive, primary, emit):
     else:
         require(mode == 'verify')
         items = (json.loads(line, object_pairs_hook=unique_object) for line in lines)
-    head = verify_items(items, key, config, now, anchor)
+    head = verify_items(items, key, config, now, anchor, history=history)
     if archive:
         require(head['seq'] == anchor['seq'] and head['at'] == anchor['at'])
     if mode == 'pack':
@@ -107,14 +108,20 @@ def convert(mode, lines, key, config, anchor, now, archive=False, primary=None):
     return output
 
 
-def write_export(destination, mode, lines, key, config, anchor, now, archive=False, primary=None):
+def write_export(destination, mode, lines, key, config, anchor, now, archive=False, primary=None,
+                 *, text=False):
     """Verify a stream once, releasing no bytes before the final checkpoint check."""
     import shutil
     import tempfile
+    require(not text or mode == 'verify')
+    history = status_report.History() if text else None
     with tempfile.SpooledTemporaryFile(max_size=1024*1024) as staged:
         def emit(row):
-            staged.write(canonical(row) + b'\n')
-        _process(mode, lines, key, config, anchor, now, archive, primary, emit)
+            if text:
+                staged.write(status_report.render(row, history).encode())
+            else:
+                staged.write(canonical(row) + b'\n')
+        _process(mode, lines, key, config, anchor, now, archive, primary, emit, history)
         staged.seek(0)
         shutil.copyfileobj(staged, destination)
 
@@ -131,7 +138,10 @@ if __name__ == '__main__':
     parser.add_argument('--archive', action='store_true',
                         help='require exact historical head instead of current freshness')
     parser.add_argument('--primary', type=Path, help='unsigned Autopilot summary for verify')
+    parser.add_argument('--text', action='store_true', help='show signed sample history in verify mode')
     args = parser.parse_args()
+    if args.text and args.mode != 'verify':
+        parser.error('--text requires verify')
     if args.primary and args.mode != 'verify':
         parser.error('--primary requires verify')
     try:
@@ -140,7 +150,7 @@ if __name__ == '__main__':
                          json.loads(args.config.read_text(), object_pairs_hook=unique_object),
                          json.loads(args.checkpoint.read_text(), object_pairs_hook=unique_object),
                          int(time.time()), args.archive,
-                         args.primary.read_bytes() if args.primary else None)
+                         args.primary.read_bytes() if args.primary else None, text=args.text)
     except (InvalidSignature, ValueError, KeyError, TypeError, AttributeError,
             RecursionError, OSError) as exc:
         parser.exit(1, f'Observer evidence rejected ({type(exc).__name__}): {exc}\n')
