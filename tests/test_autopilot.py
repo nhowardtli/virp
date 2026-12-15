@@ -12,6 +12,8 @@ import json
 import os
 import re
 import sys
+import struct
+import tempfile
 import unittest
 from unittest import mock
 
@@ -645,7 +647,7 @@ class TestShippedNodeTemplates(unittest.TestCase):
         self.assertEqual(self.load(
             "autopilot-node.home.template.json").get("baselines"), {})
 
-    def test_virp_lab_template_reproduces_the_live_colo_battery(self):
+    def test_lab_candidate_omits_retired_peer_only(self):
         cfg = ap.merge_node_config(self.load(
             "autopilot-node.virp-lab.template.json"))
         kinds = [k for _, _, k in ap.build_battery(cfg)]
@@ -654,8 +656,9 @@ class TestShippedNodeTemplates(unittest.TestCase):
                          ["wazuh_summary", "wazuh_alerts",
                           "librenms_devices", "librenms_alerts",
                           "pbs_version", "pbs_datastore_usage",
-                          "pbs_verify_tasks", "pbs_snapshots",
-                          "peer_liveness", "peer_chain_head"])
+                          "pbs_verify_tasks", "pbs_snapshots"])
+        self.assertIsNone(cfg["peer_node"])
+        self.assertIsNone(cfg["peer_device"])
 
     def test_templates_carry_no_credentials(self):
         for name in ("autopilot-node.home.template.json",
@@ -715,8 +718,7 @@ class TestHomeHostAndEdgeRows(unittest.TestCase):
         self.assertNotIn("fortigate_status", kinds)
 
     def test_colo_battery_gains_nothing(self):
-        """virp-lab names neither key, so its battery must be byte-identical
-        to what it is today. This branch must require nothing of .211."""
+        """The lab template must not inherit home-only probes."""
         cfg = ap.merge_node_config(json.load(open(os.path.join(
             REPO_ROOT, "deploy", "autopilot-node.virp-lab.template.json"))))
         kinds = [k for _, _, k in ap.build_battery(cfg)]
@@ -725,8 +727,9 @@ class TestHomeHostAndEdgeRows(unittest.TestCase):
                          ["wazuh_summary", "wazuh_alerts",
                           "librenms_devices", "librenms_alerts",
                           "pbs_version", "pbs_datastore_usage",
-                          "pbs_verify_tasks", "pbs_snapshots",
-                          "peer_liveness", "peer_chain_head"])
+                          "pbs_verify_tasks", "pbs_snapshots"])
+        self.assertIsNone(cfg["peer_node"])
+        self.assertIsNone(cfg["peer_device"])
 
     def test_home_template_now_carries_both_devices(self):
         doc = json.load(open(os.path.join(
@@ -860,6 +863,37 @@ class TestTemplateExclusions(unittest.TestCase):
         self.assertFalse(self.blocked_hit('"host": "10.0.10.100"', "10.0.10.10"))
 
 
+class TestOfflineMonitoring(unittest.TestCase):
+    def test_peerless_comparator_reports_unavailable_without_dispatch(self):
+        with mock.patch.object(ap, "NODE", {}), mock.patch.object(ap, "emit_alert") as alert, \
+             mock.patch.object(ap, "onode_send") as send:
+            self.assertEqual(ap.run_comparator(), 1)
+            send.assert_not_called()
+            self.assertEqual(alert.call_args.args[0], "comparator_not_configured")
+
+    def test_partial_ring_withholds_total_but_complete_zero_is_published(self):
+        probes = [("r1", "read", "frr_neighbors"), ("r2", "read", "frr_neighbors")]
+        good = (b"demo", {"obs_type": ap.OBS_DEVICE_OUTPUT, "tier": 1, "seq": 1,
+                           "tier_name": "GREEN", "payload": frr_neighbor_payload(0)})
+        denied = (b"", {"error_code": -50})
+        for second, expected in ((denied, None), (good, 0)):
+            with tempfile.TemporaryDirectory() as temp, \
+                 mock.patch.object(ap, "BATTERY", probes), \
+                 mock.patch.object(ap, "PUBLISHED_FILE", os.path.join(temp, "summary")), \
+                 mock.patch.object(ap, "NODE", {"baselines": {}}), \
+                 mock.patch.object(ap, "execute", side_effect=[good, second]), \
+                 mock.patch.object(ap, "verify_observation", return_value=True), \
+                 mock.patch.object(ap, "chain_append", return_value="receipt"), \
+                 mock.patch.object(ap, "chain_head", return_value=None), \
+                 mock.patch.object(ap, "emit_alert") as alert:
+                self.assertEqual(ap.run_cycle() > 0, expected is None)
+                with open(ap.PUBLISHED_FILE) as f:
+                    observed = json.load(f)["observed"]
+                self.assertEqual(observed["frr_full_adjacencies"], expected)
+                self.assertEqual("frr_coverage_incomplete" in
+                                 [c.args[0] for c in alert.call_args_list], expected is None)
+
+
 class TestAppendAcknowledgments(unittest.TestCase):
     def test_chainwalk_refused_append_fails_even_after_signing(self):
         signed = {"obs_type": ap.OBS_OUTCOME_SIGNED}
@@ -904,9 +938,11 @@ class TestAppendAcknowledgments(unittest.TestCase):
             (0x0A, True, dict(good, session_id="elsewhere"), False),
             (0x0A, True, dict(good, chain_entry_hash="x"), False),
         ]:
-            obs = {"obs_type": kind, "payload": json.dumps(entry)}
-            with mock.patch.object(ap, "onode_send", return_value=b"test"), \
-                 mock.patch.object(ap, "parse_observation", return_value=obs), \
+            data = json.dumps(entry).encode()
+            body = struct.pack("!BBH", kind, 1, len(data)) + data
+            header = struct.pack(ap.HEADER_FMT, 1, 1, 56+len(body), 1, 1, 1, 0, 7, 42)
+            raw = header + bytes(32) + body
+            with mock.patch.object(ap, "onode_send", return_value=raw), \
                  mock.patch.object(ap, "verify_observation", return_value=signed):
                 self.assertIs(ap.append_acknowledged({"session_id": "demo"}), expected)
 

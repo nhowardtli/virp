@@ -457,23 +457,34 @@ def verify_observation(raw, workdir="/tmp"):
             pass
 
 
-def append_acknowledged(req):
-    """Require a verified chain-entry reply for this session. Never replay.
+def receipt_matches(raw, session_id):
+    """Structural check only. A keyless collector cannot verify signatures."""
+    obs = parse_observation(raw)
+    if (obs.get("obs_type") != OBS_CHAIN_ENTRY or obs["version"] != 1
+            or obs["type"] != 1
+            or obs["channel"] != 1 or obs["obs_scope"] != 1
+            or obs["length"] != len(raw)):
+        return False
+    offset = HEADER_LEN + HMAC_LEN
+    length = int.from_bytes(raw[offset+2:offset+4], "big")
+    if offset + 4 + length != len(raw):
+        return False
+    try:
+        entry = json.loads(raw[offset+4:].decode("utf-8"))
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(entry, dict) or entry.get("session_id") != session_id:
+        return False
+    digest = entry.get("chain_entry_hash")
+    return (isinstance(digest, str) and len(digest) == 64
+            and all(c in "0123456789abcdefABCDEF" for c in digest))
 
-    This receipt identifies the session and chain entry. It does not prove
-    artifact content independently of a subsequent chain verification.
-    """
+
+def append_acknowledged(req):
+    """Verify the reply for this session. Never replay an uncertain append."""
     try:
         raw = onode_send(req)
-        obs = parse_observation(raw)
-        if obs.get("obs_type") != OBS_CHAIN_ENTRY or not verify_observation(raw):
-            return False
-        entry = json.loads(obs["payload"])
-        if not isinstance(entry, dict) or entry.get("session_id") != req["session_id"]:
-            return False
-        digest = entry.get("chain_entry_hash")
-        return (isinstance(digest, str) and len(digest) == 64
-                and all(c in "0123456789abcdefABCDEF" for c in digest))
+        return receipt_matches(raw, req["session_id"]) and verify_observation(raw)
     except (OSError, ValueError, subprocess.SubprocessError, struct.error):
         return False
 
@@ -802,6 +813,14 @@ def run_cycle():
         if ok:
             results.setdefault(kind, []).append(obs["payload"])
 
+    # A partial ring is not a measurement of the full topology.
+    expected = sum(kind == "frr_neighbors" for _, _, kind in BATTERY)
+    received = len(results.get("frr_neighbors", []))
+    if received != expected:
+        emit_alert("frr_coverage_incomplete", {"expected": expected, "received": received})
+        alerts += 1
+        results.pop("frr_neighbors", None)
+
     for dev in evaluate_baselines(results, NODE.get("baselines")):
         emit_alert("baseline_deviation", dev)
         alerts += 1
@@ -923,7 +942,7 @@ def publish_summary(results, alerts):
             "wazuh_total": total,
             "frr_full_adjacencies": sum(
                 count_full_adjacencies(p)
-                for p in results.get("frr_neighbors", [])) or None,
+                for p in results.get("frr_neighbors", [])) if results.get("frr_neighbors") else None,
         },
     }
     tmp = PUBLISHED_FILE + ".tmp"
@@ -1120,9 +1139,8 @@ def run_comparator():
     alerts = 0
     peer_dev = NODE.get("peer_device")
     if not peer_dev:
-        print("no peer_device configured in %s — nothing to compare"
-              % NODE_CONFIG_PATH)
-        return 0
+        emit_alert("comparator_not_configured", {"config": NODE_CONFIG_PATH})
+        return 1
 
     now = int(time.time())
     session = "autopilot-comparator:%s" % time.strftime("%Y-%m-%d",

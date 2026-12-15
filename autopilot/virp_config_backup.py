@@ -71,7 +71,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from virp_autopilot import (  # noqa: E402
     ONODE_SOCKET, OBS_DEVICE_OUTPUT, OBS_ERROR, TIER_NAMES,
-    load_node_config, onode_send, parse_observation,
+    load_node_config, onode_send, parse_observation, receipt_matches,
 )
 
 # ── Paths / policy constants ───────────────────────────────────────────
@@ -279,9 +279,12 @@ def chain_register(session_id, artifact_type, artifact_id, body_bytes,
     stored_body = len(content) < 8192
     if stored_body:
         req["artifact_content"] = content
-    resp = send(req)
-    ok = len(resp) != 4
-    return ok, (resp if ok else b""), stored_body
+    try:
+        resp = send(req)
+    except OSError:
+        return False, b"", False
+    ok = receipt_matches(resp, session_id)
+    return ok, (resp if ok else b""), stored_body and ok
 
 
 # ── Alerting (journal + local JSONL; log-only by policy) ───────────────
@@ -373,6 +376,13 @@ def run_device(device, session_id, root=BACKUP_ROOT, send=onode_send,
                                "verify with virp-tool inspect as a key "
                                "holder, or rely on the daily chainwalk")}
 
+    if not ok:
+        # Keep the local capture, but never create dependent records or
+        # propose a restore from an unconfirmed observation.
+        rec["status"] = "observation_unconfirmed"
+        _write_meta(ddir, ts, dict(meta, status=rec["status"]))
+        return rec
+
     # 4. Baseline comparison.
     baseline_path = os.path.join(ddir, "baseline.conf")
     if not os.path.exists(baseline_path):
@@ -402,13 +412,13 @@ def run_device(device, session_id, root=BACKUP_ROOT, send=onode_send,
                           sort_keys=True).encode()
         ok, receipt2, _ = chain_register(session_id, "no_drift", nodrift_id,
                                          body, send=send)
-        rec["status"] = "no_drift"
+        rec["status"] = "no_drift" if ok else "no_drift_unconfirmed"
         rec["nodrift_artifact_id"] = nodrift_id if ok else None
         if not ok:
             emit_alert("chain_register_failed",
                        {"device": device, "artifact_id": nodrift_id},
                        alerts_file)
-        _write_meta(ddir, ts, dict(meta, status="no_drift",
+        _write_meta(ddir, ts, dict(meta, status=rec["status"],
                                    baseline_sha256=rec["baseline_sha256"],
                                    nodrift_artifact_id=rec.get(
                                        "nodrift_artifact_id"),
@@ -472,6 +482,9 @@ def run_device(device, session_id, root=BACKUP_ROOT, send=onode_send,
                        "note": revert_note}, sort_keys=True).encode()
     ok, _, _ = chain_register(session_id, "drift_alert", drift_id, body,
                               send=send)
+    if not ok:
+        emit_alert("chain_register_failed",
+                   {"device": device, "artifact_id": drift_id}, alerts_file)
     rec["drift_artifact_id"] = drift_id if ok else None
     rec["restore_proposal_id"] = proposal_id
 

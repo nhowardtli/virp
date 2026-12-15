@@ -1112,6 +1112,7 @@ test-zammad-gate: $(TEST_ZAMMAD_GATE)
 # RBAC empty-result handling — no daemon, no devices)
 test-autopilot:
 	python3 tests/test_autopilot.py
+	python3 tests/test_compatibility.py
 
 test-config-backup:
 	python3 tests/test_config_backup.py

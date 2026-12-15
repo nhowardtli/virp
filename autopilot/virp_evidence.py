@@ -67,7 +67,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from virp_autopilot import (  # noqa: E402
-    OBS_DEVICE_OUTPUT, load_node_config, onode_send, parse_observation,
+    OBS_DEVICE_OUTPUT, load_node_config, onode_send, parse_observation, receipt_matches,
 )
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -331,9 +331,12 @@ def chain_register(session_id, artifact_type, artifact_id, body_bytes,
     stored_body = len(content) < 8192
     if stored_body:
         req["artifact_content"] = content
-    resp = send(req)
-    ok = len(resp) != 4
-    return ok, (resp if ok else b""), stored_body
+    try:
+        resp = send(req)
+    except OSError:
+        return False, b"", False
+    ok = receipt_matches(resp, session_id)
+    return ok, (resp if ok else b""), stored_body and ok
 
 
 # ── Alerting (journal + local JSONL; log-only by policy) ───────────────
@@ -427,11 +430,7 @@ def collect_item(device, item, session_id, controls, provenance,
            "status": None, "alerts": []}
 
     def alert(kind, detail):
-        """Alert AND record that this result alerted. The run's exit code
-        is derived from this list, not re-inferred from `status`: a chain
-        registration that failed leaves status 'ok' (the READ succeeded)
-        and would otherwise exit 0 while the evidence never made it into
-        the chain."""
+        """Record every alert so any incomplete run exits nonzero."""
         rec["alerts"].append(kind)
         emit_alert(kind, detail, alerts_file)
 
@@ -548,18 +547,25 @@ def collect_item(device, item, session_id, controls, provenance,
                            "holder"),
     }
     body = json.dumps(body_obj, sort_keys=True).encode()
-    ok2, receipt2, stored2 = chain_register(session_id, "evidence_item",
-                                            ev_id, body, send=send)
+    ok2, receipt2, stored2 = False, b"", False
+    if ok:
+        ok2, receipt2, stored2 = chain_register(session_id, "evidence_item",
+                                               ev_id, body, send=send)
     rec["evidence_artifact_id"] = ev_id if ok2 else None
-    if not ok2:
+    if ok and not ok2:
         alert("chain_register_failed",
               {"device": device, "item": name, "artifact_id": ev_id})
+
+    if not ok2:
+        rec["collection_status"] = rec["status"]
+        rec["status"] = "registration_unconfirmed"
 
     # 3. Store locally: the record, plus the raw signed bytes for any key
     #    holder to verify independently of the chain.
     ddir = os.path.join(run_dir, device)
     os.makedirs(ddir, mode=0o700, exist_ok=True)
     meta = dict(body_obj,
+                registration_confirmed=ok2,
                 session_id=session_id,
                 evidence_artifact_id=rec["evidence_artifact_id"],
                 signed_observation_b64=base64.b64encode(raw).decode(),
@@ -581,9 +587,7 @@ def collect_item(device, item, session_id, controls, provenance,
         alert("unmapped_item",
               {"device": device, "item": name,
                "controls_source": provenance["controls_source"],
-               "note": ("collected, signed and chain-registered as usual, "
-                        "and reported under UNMAPPED; add a mapping for %r "
-                        "to clear this" % name)})
+               "note": "Add a control mapping for %r" % name})
     return rec
 
 
@@ -634,9 +638,6 @@ def run(root=None, send=onode_send, alerts_file=None,
                                alerts_file=alerts_file)
             print(json.dumps(rec, sort_keys=True))
             results.append(rec)
-            # Derived from what actually alerted, not re-inferred from
-            # `status`: a failed chain registration leaves status 'ok'
-            # (the READ succeeded) and must still fail the unit.
             if rec.get("alerts"):
                 alerts += 1
 

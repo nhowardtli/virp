@@ -74,7 +74,7 @@ TEST_CHAIN_KEY = bytes((i * 7 + 3) & 0xFF for i in range(32))
 def fake_obs(payload, obs_type=OBS_DEVICE_OUTPUT, tier=0x01):
     data = payload.encode()
     body = struct.pack("!BBH", obs_type, 1, len(data)) + data
-    hdr = struct.pack("!BBHIBBHIQ", 2, 3, 24 + 32 + len(body), 1, 1, tier,
+    hdr = struct.pack("!BBHIBBHIQ", 1, 1, 24 + 32 + len(body), 1, 1, tier,
                       0, 7, 1234567890)
     return hdr + b"\x00" * 32 + body
 
@@ -96,7 +96,9 @@ class FakeSend:
         if req["action"] == "chain_append":
             if self.fail_chain:
                 return struct.pack(">i", -7)
-            return fake_obs('{"chain_entry_hash":"feed"}', obs_type=0x0B)
+            return fake_obs(json.dumps({"session_id": req["session_id"],
+                                        "chain_entry_hash": "a" * 64}),
+                            obs_type=0x0A)
         if req["action"] == "execute":
             text = self.outputs.get(req["command"], self.default)
             echo = "%s$ %s\n" % (req["device"], req["command"])
@@ -452,9 +454,27 @@ class TestCleanCycle(CollectorCase):
         self.assertEqual(rec["output_sha256"],
                          hashlib.sha256(rec["output"].encode()).hexdigest())
 
+    def test_malformed_second_receipt_does_not_count_as_success(self):
+        send = FakeSend()
+
+        def partial(req):
+            result = send(req)
+            return result[:-1] if req.get("artifact_type") == "evidence_item" else result
+
+        self.assertEqual(self.run_cycle(partial), 1)
+        folder, = [x for x in os.listdir(self.root)
+                   if os.path.isdir(os.path.join(self.root, x))]
+        with open(os.path.join(self.root, folder, "manifest.json")) as f:
+            report = json.load(f)
+        self.assertEqual(report["ok"], 0)
+        self.assertEqual(report["alerting_results"], report["expected_results"])
+        self.assertTrue(all(r["status"] == "registration_unconfirmed"
+                            for r in report["results"]))
+
     def test_chain_registration_failure_alerts(self):
         send = FakeSend(fail_chain=True)
         rc = self.run_cycle(send)
+        self.assertFalse(send.chain_appends("evidence_item"))
         # A read that succeeded but whose evidence never reached the chain
         # must NOT exit 0: the unit has to show failed, or an operator
         # would believe evidence was registered when it was not.

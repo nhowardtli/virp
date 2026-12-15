@@ -64,7 +64,7 @@ PROPOSAL_ID = "ab" * 16
 def fake_obs(payload, obs_type=OBS_DEVICE_OUTPUT, tier=0x01):
     data = payload.encode()
     body = struct.pack("!BBH", obs_type, 1, len(data)) + data
-    hdr = struct.pack("!BBHIBBHIQ", 2, 3, 24 + 32 + len(body), 1, 1, tier,
+    hdr = struct.pack("!BBHIBBHIQ", 1, 1, 24 + 32 + len(body), 1, 1, tier,
                       0, 7, 1234567890)
     return hdr + b"\x00" * 32 + body
 
@@ -83,7 +83,9 @@ class FakeSend:
     def __call__(self, req):
         self.requests.append(req)
         if req["action"] == "chain_append":
-            return fake_obs('{"chain_entry_hash":"feed"}', obs_type=0x0B)
+            return fake_obs(json.dumps({"session_id": req["session_id"],
+                                        "chain_entry_hash": "a" * 64}),
+                            obs_type=0x0A)
         if req["action"] == "execute":
             if req["command"] == cb.SHOW_RUNNING:
                 return fake_obs(self.device_config)
@@ -282,6 +284,47 @@ class TestNoBaseline(RunbookCase):
         # Only the GREEN read was submitted; observation chain-registered.
         self.assertEqual(send.executes(), [cb.SHOW_RUNNING])
         self.assertEqual(len(send.chain_appends("observation")), 1)
+
+
+class TestReceipts(RunbookCase):
+    def test_refused_observation_stops_before_proposal(self):
+        for config in (BASELINE_CFG, DRIFTED_CFG):
+            self.write_baseline(BASELINE_CFG)
+            send = FakeSend(config)
+
+            def fail(req):
+                result = send(req)
+                return bytes.fromhex("ffffffce") if req["action"] == "chain_append" else result
+
+            rec = self.run_device(fail)
+            self.assertEqual(rec["status"], "observation_unconfirmed")
+            self.assertEqual(send.executes(), [cb.SHOW_RUNNING])
+            self.assertEqual(len(send.chain_appends()), 1)
+            self.assertFalse(rec["obs_body_stored"])
+
+    def test_invalid_no_drift_reply_fails_whole_job(self):
+        from unittest.mock import patch
+        self.write_baseline(BASELINE_CFG)
+        for reply in (b"", b"garbage", fake_obs("{}"),
+                      fake_obs(json.dumps({"session_id": "wrong",
+                                           "chain_entry_hash": "f"*64}), obs_type=10)):
+            send = FakeSend(BASELINE_CFG)
+
+            def fail(req):
+                result = send(req)
+                return reply if req.get("artifact_type") == "no_drift" else result
+
+            with patch.object(cb, "load_node_config", return_value={"frr_nodes": ["frr1"]}):
+                self.assertEqual(cb.run(self.root, fail, self.alerts), 1)
+            self.assertEqual(len(send.chain_appends("no_drift")), 1)
+            self.assertIn("chain_register_failed", self.alert_kinds())
+
+    def test_timeout_is_unconfirmed_and_not_replayed(self):
+        from unittest.mock import Mock
+        send = Mock(side_effect=TimeoutError())
+        self.assertEqual(cb.chain_register("demo", "observation", "test", b"x", send),
+                         (False, b"", False))
+        send.assert_called_once()
 
 
 class TestCleanRun(RunbookCase):
