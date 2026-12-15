@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "autopilot"))
 
@@ -827,6 +828,33 @@ class TestTemplateExclusions(unittest.TestCase):
         self.assertTrue(self.blocked_hit('"host": "10.0.10.10"', "10.0.10.10"))
         self.assertFalse(self.blocked_hit('"host": "10.0.10.12"', "10.0.10.1"))
         self.assertFalse(self.blocked_hit('"host": "10.0.10.100"', "10.0.10.10"))
+
+
+class TestObservationFailures(unittest.TestCase):
+    def test_reported_policy_code(self):
+        with open(os.path.join(REPO_ROOT, "include", "virp.h")) as header:
+            self.assertRegex(header.read(), r"VIRP_ERR_ACTION_FORBIDDEN\s*=\s*-50,")
+        obs = ap.parse_observation(bytes.fromhex("ffffffce"))
+        for source in ("battery", "corpus", "chainwalk", "comparator"):
+            self.assertEqual(ap.observation_failure(source, obs),
+                             source + "_policy_refusal")
+
+    def test_other_failures_keep_existing_alerts(self):
+        for obs in (ap.parse_observation(b"x"), {"error_code": -51}, {}):
+            self.assertEqual(ap.observation_failure("battery", obs),
+                             "battery_transport")
+
+    def test_refusal_never_becomes_a_measurement(self):
+        with mock.patch.object(ap, "BATTERY", [("demo", "read", "test")]), \
+             mock.patch.object(ap, "onode_send", return_value=bytes.fromhex("ffffffce")) as send, \
+             mock.patch.object(ap, "emit_alert") as alert, \
+             mock.patch.object(ap, "evaluate_baselines", return_value=[]), \
+             mock.patch.object(ap, "publish_summary", return_value={"observed": {}}) as publish:
+            self.assertEqual(ap.run_cycle(), 1)
+            send.assert_called_once()
+            alert.assert_called_once_with("battery_policy_refusal",
+                                          {"cmd": "demo read", "obs": {"error_code": -50}})
+            publish.assert_called_once_with({}, 1)
 
 
 if __name__ == "__main__":

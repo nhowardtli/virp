@@ -492,6 +492,14 @@ def chain_append(session_id, device, raw_obs):
 
 # ── Alerting ───────────────────────────────────────────────────────────
 
+def observation_failure(source, obs):
+    """Classify the reported error without accepting it as signed evidence."""
+    # VIRP_ERR_ACTION_FORBIDDEN in include/virp.h
+    if obs.get("error_code") == -50:
+        return source + "_policy_refusal"
+    return source + "_transport"
+
+
 def emit_alert(kind, detail, sink_file=ALERTS_FILE):
     """Journal + local JSONL. Would post as a Wazuh event if a GREEN
     ingestion endpoint existed (WAZUH_GREEN_INGESTION_ENDPOINT) — none
@@ -731,7 +739,7 @@ def run_cycle():
         label = "%s %s" % (device, command)
 
         if "error_code" in obs or "parse_error" in obs:
-            emit_alert("battery_transport", {"cmd": label, "obs": obs})
+            emit_alert(observation_failure("battery", obs), {"cmd": label, "obs": obs})
             alerts += 1
             continue
 
@@ -788,7 +796,7 @@ def run_corpus():
         label = "%s :: %s" % (device, command)
 
         if "error_code" in obs or "parse_error" in obs:
-            emit_alert("corpus_transport", {"cmd": label, "obs": obs})
+            emit_alert(observation_failure("corpus", obs), {"cmd": label, "obs": obs})
             alerts += 1
             continue
 
@@ -945,7 +953,7 @@ def run_chainwalk():
                           "session_id": sid})
         obs = parse_observation(raw)
         if "error_code" in obs or obs.get("obs_type") != OBS_CHAIN_VERIFY:
-            emit_alert("chainwalk_transport", {"session": sid, "obs": obs})
+            emit_alert(observation_failure("chainwalk", obs), {"session": sid, "obs": obs})
             alerts += 1
             failures += 1
             continue
@@ -1101,11 +1109,11 @@ def run_comparator():
                           ("peer_published", PEER_CMD_PUBLISHED)):
         raw, obs = execute(peer_dev, command)
         if "error_code" in obs or "parse_error" in obs:
-            emit_alert("comparator_transport",
+            emit_alert(observation_failure("comparator", obs),
                        {"cmd": command, "obs": obs})
             alerts += 1
             peer_reads[kind] = None
-            print("  [ALERT] %-16s transport failure: %s" % (kind, obs))
+            print("  [ALERT] %-16s %s: %s" % (kind, observation_failure("comparator", obs), obs))
             continue
 
         verified = verify_observation(raw)
