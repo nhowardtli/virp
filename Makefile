@@ -1225,6 +1225,7 @@ test-virp-shell:
 .PHONY: test-evidence
 test-evidence:
 	python3 tests/test_evidence.py
+	python3 tests/test_evidence_receipts.py
 
 # Camera driver (camera/virp_camera.py) — segment attestation producer.
 # Pure python against fakes: no daemon, no camera, throwaway sqlite

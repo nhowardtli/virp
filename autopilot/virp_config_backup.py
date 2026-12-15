@@ -343,7 +343,19 @@ def run_device(device, session_id, root=BACKUP_ROOT, send=onode_send,
                    alerts_file)
         return rec
 
+    # This keyless reader can check framing and completeness, not authenticity.
     config = obs["payload"]
+    complete = (obs["version"] == 1 and obs["type"] == 1 and obs["channel"] == 1
+                and obs["obs_scope"] == 1 and obs["tier"] == 1
+                and obs["length"] == len(raw) == 60 + int.from_bytes(raw[58:60], "big")
+                and config.encode() == raw[60:] and "\x00" not in config
+                and config.rstrip().endswith("\nend")
+                and any(line.startswith("frr version ") for line in config.splitlines()))
+    if not complete:
+        rec["status"] = "invalid_capture"
+        emit_alert("invalid_capture", {"device": device, "tier": obs["tier_name"]},
+                   alerts_file)
+        return rec
     norm = normalize_config(config)
     rec["config_sha256"] = hashlib.sha256(norm.encode()).hexdigest()
 

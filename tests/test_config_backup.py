@@ -287,6 +287,19 @@ class TestNoBaseline(RunbookCase):
 
 
 class TestReceipts(RunbookCase):
+    def test_invalid_or_non_green_capture_never_reaches_drift_logic(self):
+        from unittest.mock import Mock
+        self.write_baseline(BASELINE_CFG)
+        for raw in (fake_obs(DRIFTED_CFG, tier=2), fake_obs(BASELINE_CFG)[:-1],
+                    fake_obs(BASELINE_CFG + "junk"), fake_obs("% Unknown command"),
+                    fake_obs(DRIFTED_CFG.split("\nend")[0]), fake_obs("")):
+            send = Mock(return_value=raw)
+            result = self.run_device(send)
+            self.assertEqual(result["status"], "invalid_capture")
+            send.assert_called_once()
+            self.assertEqual(os.listdir(os.path.join(self.root, "frr1")), ["baseline.conf"])
+
+
     def test_refused_observation_stops_before_proposal(self):
         for config in (BASELINE_CFG, DRIFTED_CFG):
             self.write_baseline(BASELINE_CFG)
