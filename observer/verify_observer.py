@@ -3,9 +3,16 @@ import argparse
 import hashlib
 import json
 import time
+import sys
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from reduce_primary import COLLECTION_ISSUES, METRICS, unique_object
 
 
 def check(condition, message):
@@ -59,16 +66,6 @@ def verify(lines, key, config, now, checkpoint=None):
     check(now-at <= 900, 'stale observation')
     return {'seq': seq, 'hash': prev, 'at': at,
             'endpoints': {k: v['state'] for k, v in results.items()}}
-
-
-METRICS = ('wazuh_active', 'wazuh_total', 'librenms_devices')
-
-
-COLLECTION_ISSUES = (
-    'reported_policy_refusal', 'gate_error', 'malformed_response', 'transport_error',
-    'append_unconfirmed', 'non_green_output', 'unverified', 'not_collected',
-    'ambiguous_source', 'http_denied', 'http_error', 'invalid_result', 'unavailable',
-)
 
 
 def compare(head, primary, now):
@@ -128,7 +125,7 @@ def compare(head, primary, now):
 
 
 def compare_export(head, data, now, archive=False):
-    primary = json.loads(data)
+    primary = json.loads(data, object_pairs_hook=unique_object)
     if archive:
         # The capture time is supplied by the unsigned export, never used to
         # verify the observer chain or establish current freshness.

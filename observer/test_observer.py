@@ -14,6 +14,7 @@ import checkpoint
 import observer
 import verify_checkpoint
 import verify_observer
+from reduce_primary import reduce_summary
 
 
 class IndependentObserver(unittest.TestCase):
@@ -107,6 +108,31 @@ class IndependentObserver(unittest.TestCase):
         for rows, now in [(samples[:1],103),(samples[1:],103),(samples,1200)]:
             with self.assertRaises(ValueError):
                 verify_observer.verify(rows,self.public,self.config,now,head)
+
+    def test_projection_keeps_reasons_and_excludes_private_details(self):
+        source = dict(node='virp-lab', published_at=20, alerts=1, chain_head='private',
+                      observed=dict(wazuh_active=0, wazuh_total=6, unused='private'),
+                      collection_issues=dict(librenms_devices='reported_policy_refusal',
+                                             unused='private'))
+        reduced = reduce_summary(json.dumps(source), 22)
+        self.assertNotIn('private', json.dumps(reduced))
+        self.assertEqual(reduce_summary(json.dumps(reduced), 1000), reduced)
+        report = verify_observer.compare_export(dict(at=21, endpoints={'mock':'timeout'}),
+                                               json.dumps(reduced).encode(), 1000, True)
+        self.assertEqual(report['primary_issues'], {'librenms_devices':'reported_policy_refusal'})
+        self.assertEqual(report['primary_values']['wazuh_active'], 0)
+
+    def test_projection_rejects_invalid_export_without_retimestamping(self):
+        source = dict(node='virp-lab', published_at=20, alerts=0, observed={})
+        for changes in (dict(node='other'), dict(read_at=19), dict(read_at=24),
+                        dict(observed={'wazuh_active':False}), dict(alerts=-1),
+                        dict(collection_issues={'librenms_devices':'private'}),
+                        dict(observed={'wazuh_total':6}, collection_issues={'wazuh_total':'gate_error'})):
+            with self.assertRaises(ValueError):
+                reduce_summary(json.dumps(dict(source, **changes)), 23)
+        duplicate = json.dumps(source)[:-1] + ', "alerts": 3}'
+        with self.assertRaises(ValueError):
+            reduce_summary(duplicate, 23)
 
     def test_endpoint_availability_never_implies_count_agreement(self):
         result = verify_observer.compare({'at':100,'endpoints':{'wazuh':'reachable'}},

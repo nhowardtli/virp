@@ -54,3 +54,7 @@ Read `primary_status` for timing, `primary_values` for usable counts and `primar
 ### Real-clock integration test
 
 Run `python3 -IB tests/observer_soak.py --minutes 130` for two 65-minute cycles. Omit the duration for a single smoke check. Each minute a new CLI process validates synthetic observations and reads a local publication. Five-minute steps simulate zero active agents, halted primary publication, refused reads, timeouts, uncertain receipts and a paused observer. The test checks expiry and recovery against the real 15-minute window and replays retained artifacts through disposable SQLite. It creates no schedule or live requests. Synthetic probe verification and append responses exercise the publisher only.
+
+### Reduce a primary publication before transfer
+
+Run `python3 -IB observer/reduce_primary.py published.json` locally on the source copy. Save standard output privately as primary.json and use it with `--primary`. The exporter retains the node label, publication and read times, alert count, three shared counters and their fixed collection issue codes. It omits chain identifiers and other fields. Capturing an old publication does not refresh its publication time. Reprocessing an existing export preserves its read time. This projection cannot establish source authenticity. For a historical comparison keep the original export from the time of observation.
