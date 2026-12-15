@@ -1,0 +1,92 @@
+"""Exercise the offline bridge through a disposable VIRP database."""
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+here = Path(__file__).resolve().parent
+sys.path[:0] = [str(here.parent/'observer'), str(here)]
+import test_evidence as fixture
+import evidence
+import chain_read
+import evidence_receipts
+import verify
+from observer import canonical
+
+
+def round_trip(items, key, config, now, anchor):
+    with tempfile.TemporaryDirectory() as d:
+        path = str(Path(d)/'observer.db')
+        builder = fixture.ChainBuilder(path)
+        try:
+            for item in items:
+                builder.append(item['session_id'], item['artifact_type'], item['artifact_id'],
+                               item['artifact_hash'], item['artifact_content'])
+            (sid, (seq, digest)), = builder.heads.items()
+            body = verify.head_canonical(sid, seq, digest).encode()
+            tag = hmac.new(fixture.TEST_CHAIN_KEY, body, hashlib.sha256).hexdigest()
+            builder.conn.execute('CREATE TABLE chain_heads(session_id TEXT PRIMARY KEY,'
+                                 'last_sequence INTEGER,last_entry_hash TEXT,head_hmac TEXT)')
+            builder.conn.execute('INSERT INTO chain_heads VALUES(?,?,?,?)',(sid,seq,digest,tag))
+            builder.conn.commit()
+        finally:
+            builder.close()
+        with chain_read.open_chain(path) as reader:
+            entries, artifacts, head = evidence_receipts.load_session(reader, sid)
+        checks, summary = verify.verify_chain(entries, artifacts, chain_key=fixture.TEST_CHAIN_KEY,
+                                              heads={sid:head}, selection_complete=True)
+        if (summary['failed_entries'] or summary['heads']['per_session'][sid][0]!=verify.PASS
+                or len(checks)!=len(items) or any(c.rollup != verify.PASS for c in checks)):
+            raise ValueError('chain verification failed')
+        saved = [{k:v.entry[k] for k in ('session_id','artifact_type','artifact_id','artifact_hash')}
+                 | {'artifact_content': v.artifact_raw.decode()} for v in checks]
+        return evidence.verify_items(saved, key, config, now, anchor)
+
+
+class ObserverReadback(unittest.TestCase):
+    def setUp(self):
+        sk = Ed25519PrivateKey.generate()
+        key = sk.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw).hex()
+        config = {'observer':'test', 'targets':{'a':{'sha256':'a'*64}}}
+        rows, prev = [], '0'*64
+        for seq in (1,2):
+            body = canonical(dict(schema='tli.observer.https.v1',seq=seq,previous=prev,
+                                  observer='test',at=100+seq,results={'a':{'state':'timeout'}}))
+            sig = sk.sign(body)
+            rows.append(json.dumps([body.decode(),sig.hex()]))
+            prev = hashlib.sha256(body+sig).hexdigest()
+        self.args = (key,config,103,{'seq':2,'hash':prev})
+        self.items = evidence.package(rows,*self.args)
+
+    def test_valid_chain_includes_negative_observations(self):
+        head = round_trip(self.items,*self.args)
+        self.assertEqual(head['endpoints'],{'a':'timeout'})
+
+    def test_new_valid_test_chain_does_not_legitimize_an_altered_sample(self):
+        item = self.items[0]
+        obj = json.loads(item['artifact_content'])
+        obj['sample']['results']['a']['state'] = 'connection_error'
+        item['artifact_content'] = canonical(obj).decode()
+        item['artifact_hash'] = hashlib.sha256(item['artifact_content'].encode()).hexdigest()
+        with self.assertRaises(InvalidSignature):
+            round_trip(self.items,*self.args)
+
+    def test_valid_truncated_chain_does_not_replace_external_anchor(self):
+        with self.assertRaises(ValueError):
+            round_trip(self.items[:1],*self.args)
+
+    def test_wrong_artifact_identity(self):
+        self.items[0]['artifact_id'] += ':substitute'
+        with self.assertRaises(ValueError):
+            round_trip(self.items,*self.args)
+
+
+if __name__ == '__main__':
+    unittest.main()

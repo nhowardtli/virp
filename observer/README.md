@@ -21,3 +21,9 @@ Run the offline tests with Python 3 and cryptography installed.
     python3 -IB observer/test_observer.py
 
 The deployment-specific trust pins, addresses, private scripts, recovery steps and custody record belong outside the source repository.
+
+## Offline VIRP evidence compatibility
+
+The evidence module packages a complete validated sample stream as unsubmitted evidence_item artifacts. Each contains the signed observation, pinned producer key ID and a distinct sequence-based artifact ID. Its session namespace is separate from the control reports. Treat these records as unmapped. No live registration is implemented or implied. The independent receipt log and prior checkpoint remain essential.
+
+Run python3 -IB tests/test_observer_evidence.py to write synthetic samples to a temporary SQLite database, authenticate the session head and read the retained bodies through the VIRP verifier. The tests demonstrate that a new internally consistent chain cannot legitimize an altered producer sample or a truncated stream. The trusted key and expected checkpoint must originate outside the artifact store.
