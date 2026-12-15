@@ -563,7 +563,7 @@ def rest_json(payload):
             code = None
     try:
         return code, json.loads(body)
-    except (json.JSONDecodeError, ValueError):
+    except (ValueError, RecursionError):
         return code, None
 
 
@@ -619,16 +619,19 @@ def eval_wazuh_summary(payload):
         zero agents". virp-node2's credential does exactly this.
     """
     code, doc = rest_json(payload)
-    if doc is None:
-        return ("denied", "unparseable body (HTTP %s)" % code)
-    conn = (doc.get("data") or {}).get("connection") or {}
-    if not conn:
-        return ("denied", "empty connection summary (HTTP %s) — "
-                          "RBAC denial presents as empty-result" % code)
+    if code != 200 or not isinstance(doc, dict):
+        return ("denied", "unreadable agent summary (HTTP %s)" % code)
+    if type(doc.get("error", 0)) is not int or doc.get("error", 0) != 0:
+        return ("denied", "agent summary API error")
+    data = doc.get("data")
+    conn = data.get("connection") if isinstance(data, dict) else None
+    if not isinstance(conn, dict) or not conn:
+        return ("denied", "empty or invalid connection summary (possible RBAC filtering)")
     active, total = conn.get("active"), conn.get("total")
-    if not total:
-        return ("denied", "HTTP %s with total=0 agents — resource-level "
-                          "RBAC filtering, not an agentless manager" % code)
+    if type(total) is int and total == 0:
+        return ("denied", "total=0 agents (possible RBAC filtering)")
+    if type(active) is not int or type(total) is not int or not 0 <= active <= total:
+        return ("denied", "invalid agent counts")
     return (active, total)
 
 
@@ -636,11 +639,11 @@ def eval_wazuh_affected_items(payload):
     """Generic Wazuh list endpoint → ('ok', n_items) or ('denied', why).
     RBAC denial = HTTP 200 + empty affected_items, asserted as such."""
     code, doc = rest_json(payload)
-    if doc is None:
-        return ("denied", "unparseable body (HTTP %s)" % code)
-    data = doc.get("data") or {}
-    items = data.get("affected_items")
-    if items is None:
+    if code != 200 or not isinstance(doc, dict) or doc.get("error", 0) != 0:
+        return ("denied", "unreadable response (HTTP %s)" % code)
+    data = doc.get("data")
+    items = data.get("affected_items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
         return ("denied", "no affected_items field (HTTP %s)" % code)
     if len(items) == 0 and data.get("total_affected_items", 0) == 0:
         return ("denied", "HTTP %s with empty affected_items — "
@@ -651,9 +654,12 @@ def eval_wazuh_affected_items(payload):
 def eval_librenms_count(payload, key):
     """LibreNMS endpoints carry a 'count' plus status:ok envelope."""
     code, doc = rest_json(payload)
-    if doc is None or doc.get("status") != "ok":
+    if code != 200 or not isinstance(doc, dict) or doc.get("status") != "ok":
         return None
-    return doc.get("count")
+    count = doc.get("count")
+    if type(count) is not int or count < 0 or key not in doc or not isinstance(doc[key], list):
+        return None
+    return count
 
 
 def evaluate_baselines(results, baselines=None):
@@ -769,21 +775,35 @@ def run_cycle():
     session = "autopilot:%s" % time.strftime("%Y-%m-%d", time.gmtime())
     alerts = 0
     results = {}
+    failures = {}
 
     for device, command, kind in BATTERY:
-        raw, obs = execute(device, command)
         label = "%s %s" % (device, command)
+        try:
+            raw, obs = execute(device, command)
+        except OSError:
+            # The request may already have reached the daemon. Never replay it.
+            failures[kind] = "transport_error"
+            emit_alert("battery_transport", {"cmd": label, "obs": {"transport_error": True}})
+            alerts += 1
+            continue
 
         if "error_code" in obs or "parse_error" in obs:
+            failures[kind] = ("reported_policy_refusal" if obs.get("error_code") == -50
+                              else "malformed_response" if "parse_error" in obs else "gate_error")
             emit_alert(observation_failure("battery", obs), {"cmd": label, "obs": obs})
             alerts += 1
             continue
 
-        verified = verify_observation(raw)
+        try:
+            verified = verify_observation(raw)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            verified = False
         ok = (verified and obs["tier"] == 0x01 and
               obs["obs_type"] == OBS_DEVICE_OUTPUT)
         artifact = chain_append(session, device, raw) if verified else None
         if verified and artifact is None:
+            failures[kind] = "append_unconfirmed"
             emit_alert("battery_append_unconfirmed", {"session": session, "device": device})
             alerts += 1
             continue
@@ -796,6 +816,7 @@ def run_cycle():
 
         if not ok:
             # Non-verified or non-GREEN is itself an alert.
+            failures[kind] = "non_green_output" if verified else "unverified"
             emit_alert("battery_not_green_verified",
                        {"cmd": label, "tier": obs["tier_name"],
                         "obs_type": obs["obs_type"], "verified": verified,
@@ -826,7 +847,7 @@ def run_cycle():
         alerts += 1
 
     try:
-        pub = publish_summary(results, alerts)
+        pub = publish_summary(results, alerts, failures)
         print("  published: %s" % json.dumps(pub["observed"], sort_keys=True))
     except OSError as e:
         emit_alert("publish_failed", {"error": str(e)})
@@ -905,7 +926,7 @@ def chain_head(db_path=CHAIN_DB):
     return {"session": row[0], "seq": int(row[1]), "entry_hash": row[2]}
 
 
-def publish_summary(results, alerts):
+def publish_summary(results, alerts, failures=None):
     """Write this node's view of the shared targets so the PEER can read
     it through its one exact-match GREEN row and diff it. 0644 on
     purpose: the peer's probe account only needs to read it, and it
@@ -945,6 +966,31 @@ def publish_summary(results, alerts):
                 for p in results.get("frr_neighbors", [])) if results.get("frr_neighbors") else None,
         },
     }
+    # Only export fixed reason codes for the shared counters. Never include
+    # commands, raw bodies, device names or exception text in the public file.
+    issues = {}
+    for kind, names in (("wazuh_summary", ("wazuh_active", "wazuh_total")),
+                        ("librenms_devices", ("librenms_devices",))):
+        payloads = results.get(kind, [])
+        reason = (failures or {}).get(kind)
+        if reason is not None:
+            if reason not in ("reported_policy_refusal", "gate_error", "malformed_response",
+                              "transport_error", "append_unconfirmed", "non_green_output", "unverified"):
+                reason = "unavailable"
+        elif not payloads:
+            reason = "not_collected"
+        elif len(payloads) != 1:
+            reason = "ambiguous_source"
+        elif any(summary["observed"][name] is None for name in names):
+            status, _ = rest_json(payloads[0])
+            reason = ("http_denied" if status in (401, 403) else
+                      "http_error" if status is not None and status != 200 else
+                      "invalid_result")
+        if reason:
+            for name in names:
+                summary["observed"][name] = None
+                issues[name] = reason
+    summary["collection_issues"] = issues
     tmp = PUBLISHED_FILE + ".tmp"
     with open(tmp, "w") as f:
         json.dump(summary, f, sort_keys=True)

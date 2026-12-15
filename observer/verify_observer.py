@@ -64,6 +64,13 @@ def verify(lines, key, config, now, checkpoint=None):
 METRICS = ('wazuh_active', 'wazuh_total', 'librenms_devices')
 
 
+COLLECTION_ISSUES = (
+    'reported_policy_refusal', 'gate_error', 'malformed_response', 'transport_error',
+    'append_unconfirmed', 'non_green_output', 'unverified', 'not_collected',
+    'ambiguous_source', 'http_denied', 'http_error', 'invalid_result', 'unavailable',
+)
+
+
 def compare(head, primary, now):
     """Pair signed HTTPS states with an unsigned Autopilot summary."""
     check(isinstance(primary, dict) and primary.get('node') == 'virp-lab',
@@ -79,12 +86,18 @@ def compare(head, primary, now):
         status = 'fresh'
 
     observed = primary.get('observed')
+    reasons = primary.get('collection_issues', {})
+    check(isinstance(reasons, dict), 'invalid collection issues')
     values, issues = {}, {}
     for name in (*METRICS, 'alerts'):
         source = primary if name == 'alerts' else observed
         value = source.get(name) if isinstance(source, dict) else None
         if status != 'fresh':
             issues[name] = status
+        elif name in METRICS and name in reasons:
+            reason = reasons[name]
+            issues[name] = (reason if value is None and reason in COLLECTION_ISSUES
+                            else 'invalid_collection_issue')
         elif value is None:
             issues[name] = 'missing'
         elif type(value) is not int or value < 0:

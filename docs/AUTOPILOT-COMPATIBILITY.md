@@ -26,3 +26,9 @@ For offline v1 verification in an independent verifier process, use `evidence_re
 An authenticated receipt from another entry in the same session can pass a collector's structural check. The offline verifier checks each receipt against the corresponding entry, verifies the complete session and head, and compares local metadata and output to the retained record and signed observation. This path requires retained bodies and a matching device and command echo. It does not cover later protocol versions, prove independent execution, or detect rollback of a complete authentic snapshot without a separately retained checkpoint.
 
 For this FRR lab the backup reader expects a GREEN v1 device observation containing an FRR version line and a final end marker. Other formats are held as invalid captures before drift evaluation. Confirm compatibility with actual platform output before rollout.
+
+## Shared monitoring counters
+
+The optional `collection_issues` field in published.json maps unavailable shared counters to fixed reason codes. Old exports without this field remain usable. To preserve the distinction between a missing measurement and a refused request, carry the field alongside `observed` in a reduced export. Never include command output or exception messages. The reader only accepts known codes for null counters.
+
+A reported policy refusal comes from a four-byte error reply. This is diagnostic information and cannot authenticate the decision or identify the exact rule. A transport failure or uncertain append does not authorize another attempt. A valid signed envelope can still contain an unusable HTTP response. Failed probes produce no measurements. Other probes in the same cycle continue. See observer/README.md for offline comparison.

@@ -947,6 +947,74 @@ class TestAppendAcknowledgments(unittest.TestCase):
                 self.assertIs(ap.append_acknowledged({"session_id": "demo"}), expected)
 
 
+class TestCounterPublication(unittest.TestCase):
+    def cycle(self, replies, verify=True, receipt="ack"):
+        probes = [("w", "read", "wazuh_summary"), ("l", "read", "librenms_devices")]
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.object(ap, "BATTERY", probes), \
+             mock.patch.object(ap, "PUBLISHED_FILE", os.path.join(temp, "published.json")), \
+             mock.patch.object(ap, "NODE", {"node":"virp-lab", "baselines":{}}), \
+             mock.patch.object(ap, "execute", side_effect=replies) as execute, \
+             mock.patch.object(ap, "verify_observation", side_effect=verify if isinstance(verify, Exception) else None,
+                               return_value=verify), \
+             mock.patch.object(ap, "chain_append", return_value=receipt) as append, \
+             mock.patch.object(ap, "chain_head", return_value=None), \
+             mock.patch.object(ap, "emit_alert") as alert:
+            count = ap.run_cycle()
+            self.assertEqual(execute.call_count, 2)
+            self.assertEqual(count, alert.call_count)
+            self.assertLessEqual(append.call_count, 2)
+            with open(ap.PUBLISHED_FILE) as f:
+                data = f.read()
+            self.assertNotIn("private-detail", data)
+            return json.loads(data)
+
+    @staticmethod
+    def reply(payload, tier=1):
+        return b"demo", dict(obs_type=ap.OBS_DEVICE_OUTPUT, tier=tier, seq=1,
+                             tier_name="test", payload=payload)
+
+    def test_failed_read_does_not_mask_independent_zero(self):
+        for reply, reason in (
+            ((b"", {"error_code":-50}), "reported_policy_refusal"),
+            ((b"", {"error_code":-51}), "gate_error"),
+            ((b"", {"parse_error":"private-detail"}), "malformed_response"),
+            (TimeoutError("private-detail"), "transport_error"),
+            (self.reply("private-detail", 2), "non_green_output"),
+            (self.reply(wazuh_summary_payload().replace("200", "403")), "http_denied"),
+            (self.reply(wazuh_summary_payload().replace("200", "500")), "http_error"),
+            (self.reply(wazuh_summary_payload(7, 6)), "invalid_result"),
+            (self.reply(wazuh_summary_payload(True, 6)), "invalid_result"),
+            (self.reply("w>/ [HTTP 200]\n[]"), "invalid_result"),
+        ):
+            with self.subTest(reason=reason):
+                pub = self.cycle([reply, self.reply(librenms_payload("devices", 0))])
+                self.assertEqual(pub["alerts"], 1)
+                self.assertEqual(pub["collection_issues"], {"wazuh_active":reason,"wazuh_total":reason})
+                self.assertIsNone(pub["observed"]["wazuh_active"])
+                self.assertIsNone(pub["observed"]["wazuh_total"])
+                self.assertEqual(pub["observed"]["librenms_devices"], 0)
+
+    def test_no_measurements_on_failed_verification_or_uncertain_receipt(self):
+        for verify, receipt, reason in ((False, "ack", "unverified"),
+                                         (OSError("private-detail"), "ack", "unverified"),
+                                         (True, None, "append_unconfirmed")):
+            pub = self.cycle([self.reply(wazuh_summary_payload()),
+                              self.reply(librenms_payload("devices", 6))], verify, receipt)
+            self.assertEqual(pub["alerts"], 2)
+            self.assertEqual(pub["collection_issues"], dict.fromkeys(ap.COMPARED_KEYS, reason))
+            self.assertTrue(all(pub["observed"][key] is None for key in ap.COMPARED_KEYS))
+
+    def test_malformed_rest_payloads_do_not_become_counts(self):
+        for doc in ([], None, {"status":"ok", "devices":[], "count":True},
+                    {"status":"ok", "devices":[], "count":-1},
+                    {"status":"ok", "alerts":[], "count":3}):
+            payload = "l>/ [HTTP 200]\n" + json.dumps(doc)
+            self.assertIsNone(ap.eval_librenms_count(payload, "devices"))
+            self.assertEqual(ap.eval_wazuh_summary(payload)[0], "denied")
+            self.assertEqual(ap.eval_wazuh_affected_items(payload)[0], "denied")
+
+
 class TestObservationFailures(unittest.TestCase):
     def test_reported_policy_code(self):
         with open(os.path.join(REPO_ROOT, "include", "virp.h")) as header:
@@ -971,7 +1039,7 @@ class TestObservationFailures(unittest.TestCase):
             send.assert_called_once()
             alert.assert_called_once_with("battery_policy_refusal",
                                           {"cmd": "demo read", "obs": {"error_code": -50}})
-            publish.assert_called_once_with({}, 1)
+            publish.assert_called_once_with({}, 1, {"test": "reported_policy_refusal"})
 
 
 if __name__ == "__main__":

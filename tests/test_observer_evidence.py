@@ -157,6 +157,21 @@ class ObserverReadback(unittest.TestCase):
             self.assertIsNone(result['primary_alerts'])
             self.assertIsNone(result['primary_values']['wazuh_total'])
 
+    def test_collection_reasons_are_allowlisted_and_do_not_override_staleness(self):
+        primary = dict(node='virp-lab', published_at=101, alerts=2,
+                       collection_issues={'wazuh_total':'reported_policy_refusal',
+                                          'wazuh_active':'private-detail',
+                                          'librenms_devices':'transport_error'},
+                       observed={'librenms_devices':6})
+        result = self.comparison(primary)
+        self.assertNotIn('private-detail', json.dumps(result))
+        self.assertIsNone(result['primary_values']['librenms_devices'])
+        self.assertEqual(result['primary_issues'], {
+            'wazuh_total':'reported_policy_refusal', 'wazuh_active':'invalid_collection_issue',
+            'librenms_devices':'invalid_collection_issue'})
+        old = self.comparison(dict(primary, read_at=1002), True)
+        self.assertEqual(set(old['primary_issues'].values()), {'stale'})
+
     def test_invalid_counts_and_source(self):
         primary = dict(node='virp-lab', published_at=103, alerts=False)
         for total, issue in ((0, 'zero_total_unverified'), (3, 'inconsistent_counts')):
