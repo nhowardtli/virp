@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 import hashlib
@@ -11,6 +12,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import checkpoint
+import reconcile
 import observer
 import verify_checkpoint
 import verify_observer
@@ -69,6 +71,58 @@ class IndependentObserver(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM checkpoints').fetchone()[0], 1)
         second = self.pair(dict(self.snapshot, observed=1002))
         self.assertEqual(verify_checkpoint.verify(self.public, [first, second])['seq'], 2)
+
+    def lookup(self, anchor, snapshot):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'checkpoints.db'
+            copy = sqlite3.connect(path)
+            try:
+                self.db.backup(copy)
+            finally:
+                copy.close()
+            before = path.read_bytes()
+            try:
+                return reconcile.reconcile(path, self.public, anchor, snapshot)
+            finally:
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_lost_reply_recovered_after_a_later_submission(self):
+        first = self.pair(self.snapshot)
+        anchor = verify_checkpoint.verify(self.public, [first])
+        saved, receipt = self.pair(dict(self.snapshot, observed=1001))
+        self.pair(dict(self.snapshot, observed=1002))
+        result = self.lookup(anchor, saved)
+        self.assertEqual(result['matched'], dict(seq=2, receipt=receipt))
+        self.assertEqual(result['verified_head']['seq'], 3)
+        self.assertEqual(result['status'], 'recorded')
+        self.assertNotIn('a'*64, json.dumps(result))
+
+    def test_missing_reply_stays_uncertain(self):
+        first = self.pair(self.snapshot)
+        anchor = verify_checkpoint.verify(self.public, [first])
+        result = self.lookup(anchor, dict(self.snapshot, observed=1001))
+        self.assertEqual(result['status'], 'unconfirmed')
+        self.assertIsNone(result['matched'])
+
+    def test_recovery_rejects_rollback_and_damaged_later_row(self):
+        first = self.pair(self.snapshot)
+        second = self.pair(dict(self.snapshot, observed=1001))
+        anchor = verify_checkpoint.verify(self.public, [first, second])
+        self.db.execute("UPDATE checkpoints SET digest='invalid' WHERE seq=2")
+        self.db.commit()
+        with self.assertRaises(ValueError):
+            self.lookup(anchor, self.snapshot)
+        self.db.execute('DELETE FROM checkpoints WHERE seq=2')
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, 'truncated'):
+            self.lookup(anchor, self.snapshot)
+
+    def test_recovery_holds_on_signed_conflict(self):
+        first = self.pair(self.snapshot)
+        anchor = verify_checkpoint.verify(self.public, [first])
+        self.pair(dict(self.snapshot, observed=1001, heads={'a'*64:[1,'b'*64]}))
+        with self.assertRaisesRegex(ValueError, 'conflict'):
+            self.lookup(anchor, self.snapshot)
 
     def test_swapped_records_or_forged_receipt(self):
         first = self.pair(self.snapshot)

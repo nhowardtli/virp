@@ -72,3 +72,11 @@ On a system already holding an authorized local chain copy, run the following wi
 The checker opens SQLite read-only in one transaction. It verifies the observer receipts and requires their final digest to match the external anchor. It then recalculates the entry hashes, walks each session from its genesis, checks every previously witnessed sequence against the exact historical row and verifies that each current head matches its tail. It reports counts only. A missing session, inconsistent record or unverified receipt blocks a successful result. Retain the original evidence for reconciliation.
 
 This is a history consistency check. The primary HMACs and artifact bodies remain unchecked. A new or extended sequence has no independent proof of execution. The tool cannot establish that the database copy is current. It does not send a checkpoint, make a policy decision, read the artifact table or require a primary key.
+
+### Reconcile an uncertain checkpoint submission
+
+Use a local copy of the observer checkpoint database, pinned public key, separately held anchor and the original reduced snapshot. No signing key or live connection is involved.
+
+    python3 -IB observer/reconcile.py checkpoints.db observer.pub retained.anchor submitted.json
+
+Exit 0 returns the exact signed receipt after checking the whole available log, including later receipts. Keep the returned receipt with the original snapshot. Exit 1 means the submitted digest was absent in this copy. An older valid copy may lack a later entry, so absence cannot prove a failed write. Exit 2 covers malformed input, signature failures, rollback before the anchor and signed conflicts. Preserve evidence and do not resend on either nonzero result. A receipt establishes that the observer recorded the supplied snapshot. It cannot vouch for the primary's contents.
