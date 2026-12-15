@@ -62,3 +62,13 @@ Run `python3 -IB observer/reduce_primary.py published.json` locally on the sourc
 The CLI verifies each sample once and stages output in a private temporary file after the first MiB. Allocate temporary disk space for the full export. A bad final checkpoint discards the staged bytes. Use a new output path and check exit status before promoting the file. A downstream write failure can still interrupt the final copy. The Python `convert` helper keeps results in memory for small tests.
 
 For an operator summary add `--text` to the verify command. The output shows the last signed state separately from totals for all records, the largest interval and the number of intervals over 15 minutes. Gaps describe missing observations and cannot establish outage duration. Times are UTC. The archive heading applies to the whole report, including the primary's freshness at capture. The text report is a derived view. Retain the signed originals and checkpoint separately.
+
+### Check retained session history without a live submission
+
+On a system already holding an authorized local chain copy, run the following with the independently retained observer key and latest receipt anchor. Supply all snapshot prefixes in order, each with a .json and .receipt file.
+
+    python3 -IB observer/check_continuity.py chain.db observer.pub second.anchor first second
+
+The checker opens SQLite read-only in one transaction. It verifies the observer receipts and requires their final digest to match the external anchor. It then recalculates the entry hashes, walks each session from its genesis, checks every previously witnessed sequence against the exact historical row and verifies that each current head matches its tail. It reports counts only. A missing session, inconsistent record or unverified receipt blocks a successful result. Retain the original evidence for reconciliation.
+
+This is a history consistency check. The primary HMACs and artifact bodies remain unchecked. A new or extended sequence has no independent proof of execution. The tool cannot establish that the database copy is current. It does not send a checkpoint, make a policy decision, read the artifact table or require a primary key.
