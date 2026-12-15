@@ -1,6 +1,7 @@
 """Exercise the offline bridge through a disposable VIRP database."""
 import hashlib
 import hmac
+import io
 import json
 from pathlib import Path
 import sys
@@ -181,6 +182,33 @@ class ObserverReadback(unittest.TestCase):
                              librenms_devices='invalid_count', wazuh_active=issue, wazuh_total=issue))
         with self.assertRaisesRegex(ValueError, 'unexpected primary'):
             self.comparison(dict(primary, node='other'))
+
+    def test_streaming_export_never_releases_a_partial_log(self):
+        key, config, now, anchor = self.args
+        for rows, checkpoint in ((self.rows[:-1], anchor),
+                                 (self.rows, dict(anchor, hash='0'*64)),
+                                 (self.rows + ['invalid'], anchor)):
+            destination = io.BytesIO()
+            with self.assertRaises(ValueError):
+                evidence.write_export(destination, 'pack', iter(rows), key, config, checkpoint, now)
+            self.assertEqual(destination.getvalue(), b'')
+
+    def test_streaming_output_round_trip(self):
+        key, config, now, anchor = self.args
+        packed = io.BytesIO()
+        evidence.write_export(packed, 'pack', iter(self.rows), key, config, anchor, now)
+        self.assertEqual(packed.getvalue(), b''.join(canonical(i)+b'\n' for i in self.items))
+        packed.seek(0)
+        checked = io.BytesIO()
+        evidence.write_export(checked, 'verify', packed, key, config, anchor, now)
+        self.assertEqual(json.loads(checked.getvalue())['hash'], anchor['hash'])
+
+    def test_duplicate_envelope_field_is_rejected(self):
+        lines = [json.dumps(item) for item in self.items]
+        lines[-1] = '{"artifact_type":"other",' + lines[-1][1:]
+        key, config, now, anchor = self.args
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            evidence.convert('verify', lines, key, config, anchor, now)
 
     def test_valid_chain_includes_negative_observations(self):
         head = round_trip(self.items,*self.args)

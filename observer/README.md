@@ -58,3 +58,5 @@ Run `python3 -IB tests/observer_soak.py --minutes 130` for two 65-minute cycles.
 ### Reduce a primary publication before transfer
 
 Run `python3 -IB observer/reduce_primary.py published.json` locally on the source copy. Save standard output privately as primary.json and use it with `--primary`. The exporter retains the node label, publication and read times, alert count, three shared counters and their fixed collection issue codes. It omits chain identifiers and other fields. Capturing an old publication does not refresh its publication time. Reprocessing an existing export preserves its read time. This projection cannot establish source authenticity. For a historical comparison keep the original export from the time of observation.
+
+The CLI verifies each sample once and stages output in a private temporary file after the first MiB. Allocate temporary disk space for the full export. A bad final checkpoint discards the staged bytes. Use a new output path and check exit status before promoting the file. A downstream write failure can still interrupt the final copy. The Python `convert` helper keeps results in memory for small tests.

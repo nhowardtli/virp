@@ -14,6 +14,7 @@ if __name__ == "__main__":
 
 import verify_observer
 from observer import canonical
+from reduce_primary import unique_object
 
 FORMAT = 'tli.observer.evidence.v1'
 
@@ -24,7 +25,9 @@ def require(ok):
 
 
 def make_item(line, public_key):
-    raw, sig = json.loads(line)
+    pair = json.loads(line)
+    require(isinstance(pair, list) and len(pair) == 2)
+    raw, sig = pair
     record = json.loads(raw)
     require(canonical(record).decode('ascii') == raw)
     pk = bytes.fromhex(public_key)
@@ -54,39 +57,66 @@ def package(lines, key, config, now, anchor):
     return [make_item(row, key) for row in rows]
 
 
-def verify_items(items, key, config, now, anchor):
-    require(anchor and type(anchor['seq']) is int and anchor['seq'] > 0)
-    lines = []
+def _signed_lines(items, key):
     for item in items:
         body = json.loads(item['artifact_content'])
         line = json.dumps([canonical(body['sample']).decode('ascii'), body['signature']])
         require(item == make_item(line, key))
-        lines.append(line)
-    return verify_observer.verify(lines, key, config, now, anchor)
+        yield line
 
 
-def convert(mode, lines, key, config, anchor, now, archive=False, primary=None):
-    """Validate the complete input before returning any output."""
+def verify_items(items, key, config, now, anchor):
+    require(anchor and type(anchor['seq']) is int and anchor['seq'] > 0)
+    return verify_observer.verify(_signed_lines(items, key), key, config, now, anchor)
+
+
+def _stage(lines, key, emit):
+    # The destination must be private until the entire stream passes.
+    for line in lines:
+        item = make_item(line, key)
+        emit(item)
+        yield item
+
+
+def _process(mode, lines, key, config, anchor, now, archive, primary, emit):
     wall_time = now
     require(primary is None or mode == "verify")
     if archive:
-        # Archive verification is bound to the exact, separately retained head.
         now = anchor['at']
         require(type(now) is int)
     if mode == 'pack':
-        items = package(lines, key, config, now, anchor)
+        items = _stage(lines, key, emit)
     else:
         require(mode == 'verify')
-        items = [json.loads(line) for line in lines]
+        items = (json.loads(line, object_pairs_hook=unique_object) for line in lines)
     head = verify_items(items, key, config, now, anchor)
     if archive:
         require(head['seq'] == anchor['seq'] and head['at'] == anchor['at'])
     if mode == 'pack':
-        return items
+        return
     if primary is not None:
         head['comparison'] = verify_observer.compare_export(head, primary, wall_time, archive)
         head['observer_key_id'] = hashlib.sha256(bytes.fromhex(key)).hexdigest()
-    return [dict(head, validation='archive' if archive else 'current')]
+    emit(dict(head, validation='archive' if archive else 'current'))
+
+
+def convert(mode, lines, key, config, anchor, now, archive=False, primary=None):
+    """In-memory helper for small exports."""
+    output = []
+    _process(mode, lines, key, config, anchor, now, archive, primary, output.append)
+    return output
+
+
+def write_export(destination, mode, lines, key, config, anchor, now, archive=False, primary=None):
+    """Verify a stream once, releasing no bytes before the final checkpoint check."""
+    import shutil
+    import tempfile
+    with tempfile.SpooledTemporaryFile(max_size=1024*1024) as staged:
+        def emit(row):
+            staged.write(canonical(row) + b'\n')
+        _process(mode, lines, key, config, anchor, now, archive, primary, emit)
+        staged.seek(0)
+        shutil.copyfileobj(staged, destination)
 
 
 if __name__ == '__main__':
@@ -106,12 +136,11 @@ if __name__ == '__main__':
         parser.error('--primary requires verify')
     try:
         with args.source.open() as stream:
-            output = convert(args.mode, stream, args.public_key.read_text().strip(),
-                             json.loads(args.config.read_text()),
-                             json.loads(args.checkpoint.read_text()),
-                             int(time.time()), args.archive,
-                             args.primary.read_bytes() if args.primary else None)
-    except (InvalidSignature, ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+            write_export(sys.stdout.buffer, args.mode, stream, args.public_key.read_text().strip(),
+                         json.loads(args.config.read_text(), object_pairs_hook=unique_object),
+                         json.loads(args.checkpoint.read_text(), object_pairs_hook=unique_object),
+                         int(time.time()), args.archive,
+                         args.primary.read_bytes() if args.primary else None)
+    except (InvalidSignature, ValueError, KeyError, TypeError, AttributeError,
+            RecursionError, OSError) as exc:
         parser.exit(1, f'Observer evidence rejected ({type(exc).__name__}): {exc}\n')
-    for row in output:
-        print(canonical(row).decode('ascii'))
