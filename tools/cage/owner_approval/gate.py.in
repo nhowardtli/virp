@@ -1,0 +1,95 @@
+"""Kestrel owner authorization on VM211. No executor or device credentials."""
+import hashlib,json,os,re,secrets,sqlite3,sys,time
+from pathlib import Path
+ROOT=Path('@ROOT@')
+ROUTER=Path('@ROUTER@')
+PLAN=Path('@PLAN@')
+NETWORK=Path('@NETWORK@')
+INVENTORY=Path('@INVENTORY@')
+MACHINE='@MACHINE@'
+def need(ok):
+    if not ok:raise PermissionError('Kestrel authorization denied')
+def sha(data):return hashlib.sha256(data).hexdigest()
+def trusted(p):
+    s=p.lstat()
+    need(not p.is_symlink() and s.st_uid==0 and not s.st_mode&0o022)
+    return p.read_bytes()
+def identity():
+    need(os.geteuid()==0 and Path('/etc/machine-id').read_text().strip()==MACHINE)
+    need(ROOT.is_dir() and not ROOT.is_symlink() and ROOT.stat().st_uid==0 and ROOT.stat().st_mode&0o777==0o700)
+def plan(command):
+    src=trusted(PLAN)
+    need(sha(src)=='@plan_sha256@')
+    scope={}
+    exec(compile(src,str(PLAN),'exec'),scope)
+    return scope['plan'](command)
+def pairs(items):
+    d=dict(items);need(len(d)==len(items));return d
+def classify(q):
+    op=q['operation']
+    if op in ('status','stop'):return
+    if op=='vm_control':
+        need(set(q)=={'operation','action'} and q['action'] in ('status','stop'));return
+    if op=='network_execute':
+        need(sha(trusted(NETWORK))=='@network_sha256@')
+        inv=trusted(INVENTORY)
+        need(sha(inv)=='@inventory_sha256@')
+        need(q['command'] in json.loads(inv)[q['device']]['commands']);return
+    need(re.fullmatch('[0-9a-f]{32}',q['request_id']))
+    fields={'operation','request_id','rationale'}
+    if op=='port_open_execute':
+        need(set(q)==fields|{'command'})
+        lines=plan(q['command'])
+        if len(lines)==1 and lines[0].startswith('show '):return
+        need(len(lines)==4 and lines[0]=='configure terminal' and lines[-1]=='end')
+        return ('@switch@',q['command'])
+    need(set(q)==fields|{'target','action'})
+    target,change={'vm_execute':('@vm@','reboot'),'windows_execute':('@windows@','provision')}[op]
+    need(q['target']==target and q['action'] in ('status',change))
+    if q['action']==change:return (target,change)
+def policy():
+    paths=[ROUTER,Path(__file__),PLAN,Path('@switch_profile@'),Path('@vm_profile@'),Path('@windows_profile@')]
+    return sha(''.join(sha(trusted(p)) for p in paths).encode())
+def database():
+    db=sqlite3.connect(ROOT/'tickets.db',isolation_level=None,timeout=2)
+    db.execute('PRAGMA synchronous=FULL')
+    db.execute('CREATE TABLE IF NOT EXISTS tickets(token TEXT PRIMARY KEY,target TEXT,action TEXT,policy TEXT,boot TEXT,issued INTEGER,deadline INTEGER,used INTEGER,rid TEXT UNIQUE,digest TEXT)')
+    return db
+def ready():
+    need(not os.path.lexists(ROOT/'HOLD'))
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip(),time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+def issue(target,action):
+    if target=='@switch@':need(len(plan(action))==4)
+    else:need((target,action) in [('@vm@','reboot'),('@windows@','provision')])
+    token='KST-'+secrets.token_hex(16)
+    db=database()
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        boot,now=ready()
+        need(not db.execute('SELECT 1 FROM tickets WHERE boot=? AND used IS NULL AND deadline>?',(boot,now)).fetchone())
+        db.execute('INSERT INTO tickets VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL)',(sha(token.encode()),target,action,policy(),boot,int(time.time()),now+180000000000))
+        db.commit()
+    finally:db.close()
+    return token
+def authorize(raw):
+    q=json.loads(raw,object_pairs_hook=pairs)
+    change=classify(q)
+    if not change:return
+    token=q['rationale']
+    need(re.fullmatch('KST-[0-9a-f]{32}',token))
+    db=database()
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        fingerprint=policy()
+        boot,now=ready()
+        cur=db.execute('UPDATE tickets SET used=?,rid=?,digest=? WHERE token=? AND target=? AND action=? AND policy=? AND boot=? AND deadline>? AND used IS NULL',
+          (int(time.time()),q['request_id'],sha(raw),sha(token.encode()),*change,fingerprint,boot,now))
+        need(cur.rowcount==1)
+        db.commit()
+    finally:db.close()
+def cli():
+    identity()
+    need(os.environ.get('SUDO_USER')=='@administrator@')
+    need(len(sys.argv)==4 and sys.argv[1]=='approve')
+    print(issue(*sys.argv[2:]))
+if __name__=='__main__':cli()
