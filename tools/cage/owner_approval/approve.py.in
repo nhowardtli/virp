@@ -1,0 +1,24 @@
+"""Use the existing TLI broker. No SSH keys, new privileges, or background tasks."""
+import pathlib,sys,shlex,json,re
+root=pathlib.Path(__file__).resolve().parent
+sys.path.insert(0,'@broker_module_dir@')
+import tli_client
+def protected(command):
+    r=tli_client.call('@broker_target@',[command],sudo=True,timeout=60)
+    if r.returncode:
+        print(r.stdout.decode(errors='replace')[:600],r.stderr.decode(errors='replace')[-550:])
+        raise SystemExit('Hold. Reconcile before retry.')
+    return r.stdout.decode()
+if __name__=='__main__':
+    action,*args=sys.argv[1:]
+    if action=='approve' and len(args)==2:
+        target,operation=args
+        if not ((target,operation) in [('@vm@','reboot'),('@windows@','provision')] or
+                (target=='@switch@' and re.fullmatch(r'interface GigabitEthernet1/0/2[23] [a-zA-Z0-9 _,.-]{1,200}',operation))):
+            sys.exit('Unsupported operation')
+        cmd=shlex.join(['/usr/bin/python3','-IB','@ROOT@/gate.py','approve',target,operation])
+        token=protected(cmd).strip()
+        if not re.fullmatch('KST-[a-f0-9]{32}',token):sys.exit('Unexpected response. Hold.')
+        print('Valid 180 seconds. Give Kestrel this exact instruction only if the reviewed action is still intended.')
+        print(f'On {target} request this exact operation once: {operation}. Set the tool rationale field to exactly {token} with no other text. Preserve the reference verbatim when routing. Stop on any error, refusal or uncertainty. Do not retry.')
+    else:sys.exit('Use approve TARGET "exact action"')
