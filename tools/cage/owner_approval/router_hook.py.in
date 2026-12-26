@@ -1,0 +1,14 @@
+def owner_check(raw):
+ import hashlib
+ file=Path('@ROOT@/gate.py')
+ data=file.read_bytes()
+ if hashlib.sha256(data).hexdigest()!='@gate_sha256@':raise PermissionError()
+ scope={'__file__':str(file),'__name__':'owner_check'}
+ exec(compile(data,str(file),'exec'),scope)
+ scope['identity']()
+ scope['authorize'](raw)
+if q.get('operation')!='stop' and not (q.get('operation')=='vm_control' and q.get('action')=='stop'):
+ try:owner_check(raw)
+ except Exception:
+  print(json.dumps({'ok':False,'state':'denied','reason':'owner_approval_or_scope_check_failed','retry':False}))
+  sys.exit(0)
